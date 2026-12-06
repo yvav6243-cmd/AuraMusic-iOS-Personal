@@ -1081,19 +1081,21 @@ public final class LyricsService: ObservableObject {
         let expectsKorean = containsScript(referenceText, pattern: "\\p{Hangul}")
         let expectsChinese = !expectsJapanese && containsScript(referenceText, pattern: "\\p{Han}")
 
-        let normTargetTitle = targetTitle.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let normTargetTitle = TrackMatchingEngine.normalizeTitle(targetTitle, strippingArtist: targetArtist)
         let normTargetArtist = targetArtist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetQualifiers = TrackMatchingEngine.versionQualifiers(of: targetTitle)
 
         let scored = valid.map { item -> (dto: LRCLIBEntryDTO, score: Int) in
             let textSample = (item.syncedLyrics ?? item.plainLyrics ?? "")
             let metaSample = "\(item.trackName) \(item.albumName ?? "")"
+            let isExactVideoIDMatch = (item.albumName == "YouTube Music Synced")
             var score = 0
 
             // Strongly prefer time-synchronized LRC lyrics
             if !(item.syncedLyrics ?? "").isEmpty {
                 score += 120
                 // Exact YouTube Music videoId timed lyrics match bonus
-                if item.albumName == "YouTube Music Synced" {
+                if isExactVideoIDMatch {
                     score += 55
                 }
             }
@@ -1119,21 +1121,26 @@ public final class LyricsService: ObservableObject {
                 score += hasHan ? 160 : -140
             }
 
-            // Title & artist relevance scoring so title-only fallbacks don't match wrong songs
-            let itemTitle = item.trackName.lowercased()
-            let itemArtist = item.artistName.lowercased()
-            if !normTargetTitle.isEmpty {
-                if itemTitle == normTargetTitle {
-                    score += 45
-                } else if itemTitle.contains(normTargetTitle) || normTargetTitle.contains(itemTitle) {
-                    score += 25
-                } else {
-                    score -= 35
+            // Strict normalized title & artist relevance scoring so similar-name songs never hijack lyrics
+            if !isExactVideoIDMatch {
+                let itemNormTitle = TrackMatchingEngine.normalizeTitle(item.trackName, strippingArtist: item.artistName)
+                if !normTargetTitle.isEmpty {
+                    if itemNormTitle == normTargetTitle {
+                        score += 90
+                    } else {
+                        score -= 90
+                    }
+                    if TrackMatchingEngine.versionQualifiers(of: item.trackName) != targetQualifiers {
+                        score -= 100
+                    }
                 }
-            }
-            if !normTargetArtist.isEmpty && !normTargetArtist.contains("youtube") && !normTargetArtist.contains("music") {
-                if itemArtist == normTargetArtist || itemArtist.contains(normTargetArtist) || normTargetArtist.contains(itemArtist) {
-                    score += 35
+                if !normTargetArtist.isEmpty && !normTargetArtist.contains("youtube") && !normTargetArtist.contains("music") {
+                    let artistSim = TrackMatchingEngine.artistSimilarity(item.artistName, targetArtist)
+                    if artistSim >= 0.65 {
+                        score += 60
+                    } else if artistSim < 0.35 {
+                        score -= 90
+                    }
                 }
             }
 

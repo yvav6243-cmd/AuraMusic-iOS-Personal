@@ -3307,4 +3307,194 @@ final class AuraMusicCoreTests: XCTestCase {
         XCTAssertEqual(info[MPNowPlayingInfoPropertyIsLiveStream] as? Bool, false)
         XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .playing)
     }
+
+    // MARK: - Strict Track Matching, Grouping & Offline Separation Tests
+
+    func testTrackMatcherNeverConfusesDifferentSongsWithSimilarNamesOrVersions() {
+        let matcher = TrackMatchingEngine()
+
+        func makeTrack(
+            provider: MusicProviderType = .youtubeMusic,
+            id: String,
+            title: String,
+            artist: String,
+            duration: TimeInterval = 200
+        ) -> UniversalTrack {
+            UniversalTrack(
+                provider: provider,
+                providerTrackID: id,
+                title: title,
+                artist: artist,
+                album: "Single",
+                duration: duration,
+                isStreamable: true
+            )
+        }
+
+        // 1. Substring-contained titles MUST NEVER match
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "t1", title: "Love", artist: "Artist A"),
+            makeTrack(provider: .appleMusic, id: "t2", title: "Love Is Gone", artist: "Artist A")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "s1", title: "Star", artist: "The Weeknd"),
+            makeTrack(provider: .appleMusic, id: "s2", title: "Starboy", artist: "The Weeknd")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "b1", title: "Song", artist: "Blur"),
+            makeTrack(provider: .appleMusic, id: "b2", title: "Song 2", artist: "Blur")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "r1", title: "Ночь", artist: "Исполнитель"),
+            makeTrack(provider: .appleMusic, id: "r2", title: "Ночной город", artist: "Исполнитель")
+        ))
+
+        // 2. Different musical versions (Slowed, Remix, Live) MUST stay separate
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "v1", title: "Blinding Lights", artist: "The Weeknd"),
+            makeTrack(provider: .appleMusic, id: "v2", title: "Blinding Lights (Slowed + Reverb)", artist: "The Weeknd")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "v3", title: "Save Your Tears", artist: "The Weeknd"),
+            makeTrack(provider: .appleMusic, id: "v4", title: "Save Your Tears (Remix)", artist: "The Weeknd")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "v5", title: "After Hours", artist: "The Weeknd"),
+            makeTrack(provider: .appleMusic, id: "v6", title: "After Hours (Live)", artist: "The Weeknd")
+        ))
+
+        // 3. Different artists or artist substring traps ("Sia" vs "Anastasia") MUST stay separate
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "a1", title: "Hello", artist: "Adele"),
+            makeTrack(provider: .appleMusic, id: "a2", title: "Hello", artist: "Lionel Richie")
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "a3", title: "Dreams", artist: "Sia"),
+            makeTrack(provider: .appleMusic, id: "a4", title: "Dreams", artist: "Anastasia")
+        ))
+
+        // 4. Huge duration mismatch (e.g. 65s Interlude vs 210s Full Track) MUST NOT match
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(id: "d1", title: "Sunrise", artist: "Artist X", duration: 65),
+            makeTrack(provider: .appleMusic, id: "d2", title: "Sunrise", artist: "Artist X", duration: 210)
+        ))
+
+        // 5. Same-provider different IDs and similar names MUST remain separate search cards
+        let love = makeTrack(provider: .youtubeMusic, id: "YT_LOVE_1", title: "Love", artist: "Artist A")
+        let loveIsGone = makeTrack(provider: .youtubeMusic, id: "YT_LOVE_2", title: "Love Is Gone", artist: "Artist A")
+        let loveDuplicateSameProvider = makeTrack(provider: .youtubeMusic, id: "YT_LOVE_3", title: "Love", artist: "Artist A")
+        let separated = matcher.groupMatchingTracks([love, loveIsGone, loveDuplicateSameProvider])
+        XCTAssertEqual(separated.count, 3, "Distinct YouTube IDs and similar-titled songs must stay separate search results")
+
+        // 6. Legitimate cross-provider variant STILL matches cleanly
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-sb", title: "Starboy (feat. Daft Punk)", artist: "The Weeknd", duration: 230),
+            makeTrack(provider: .youtubeMusic, id: "yt-sb", title: "Starboy [Official Audio]", artist: "The Weeknd & Daft Punk", duration: 231)
+        ))
+    }
+
+    @MainActor
+    func testOfflineDownloadNeverHijacksDifferentSongWithSimilarNameOrDifferentSameProviderID() throws {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dlDir = docs.appendingPathComponent("AuraDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let relPath = "AuraDownloads/offline_strict_love.wav"
+        let fullURL = docs.appendingPathComponent(relPath)
+        try UniversalAudioPlayerEngine.buildSubAudibleKeepAliveWAVData().write(to: fullURL, options: .atomic)
+
+        let downloadedLove = UniversalTrack(
+            provider: .youtubeMusic,
+            providerTrackID: "LOVE_ORIG_1",
+            title: "Love",
+            artist: "Artist A",
+            album: "Single",
+            duration: 200.0,
+            isStreamable: true
+        )
+        defer {
+            OfflineDownloadManager.shared.removeDownload(trackID: downloadedLove.id)
+            try? FileManager.default.removeItem(at: fullURL)
+        }
+        OfflineDownloadManager.shared.registerCompletedDownloadForTesting(track: downloadedLove, relativePath: relPath)
+
+        // Different song with substring-similar name MUST NOT hijack downloaded "Love" audio
+        let loveIsGone = UniversalTrack(
+            provider: .youtubeMusic,
+            providerTrackID: "LOVE_GONE_2",
+            title: "Love Is Gone",
+            artist: "Artist A",
+            album: "Single",
+            duration: 205.0,
+            isStreamable: true
+        )
+        XCTAssertNil(OfflineDownloadManager.shared.completedLocalRelativePath(for: loveIsGone))
+
+        // Slowed version MUST NOT hijack original version's audio
+        let loveSlowed = UniversalTrack(
+            provider: .youtubeMusic,
+            providerTrackID: "LOVE_SLOW_3",
+            title: "Love (Slowed)",
+            artist: "Artist A",
+            album: "Single",
+            duration: 220.0,
+            isStreamable: true
+        )
+        XCTAssertNil(OfflineDownloadManager.shared.completedLocalRelativePath(for: loveSlowed))
+
+        // Different upload ID on the same provider MUST NOT hijack
+        let altYouTubeUpload = UniversalTrack(
+            provider: .youtubeMusic,
+            providerTrackID: "LOVE_ALT_4",
+            title: "Love",
+            artist: "Artist A",
+            album: "Single",
+            duration: 200.0,
+            isStreamable: true
+        )
+        XCTAssertNil(OfflineDownloadManager.shared.completedLocalRelativePath(for: altYouTubeUpload))
+
+        // Legitimate cross-provider exact match (Apple Music <-> YouTube Music) STILL resolves offline audio cleanly
+        let appleExact = UniversalTrack(
+            provider: .appleMusic,
+            providerTrackID: "am-love-1",
+            title: "Love",
+            artist: "Artist A",
+            album: "Single",
+            duration: 201.0,
+            isStreamable: false
+        )
+        XCTAssertEqual(OfflineDownloadManager.shared.completedLocalRelativePath(for: appleExact), relPath)
+    }
+
+    func testLyricsCandidateSelectorPrefersExactTitleOverSimilarSubstringTitle() {
+        let wrongSimilarCandidate = LRCLIBEntryDTO(
+            id: 501,
+            trackName: "Love Is Gone",
+            artistName: "Artist A",
+            albumName: "Single",
+            duration: 200,
+            instrumental: false,
+            plainLyrics: nil,
+            syncedLyrics: "[00:05.00]Wrong song lyrics line"
+        )
+        let exactCandidate = LRCLIBEntryDTO(
+            id: 502,
+            trackName: "Love",
+            artistName: "Artist A",
+            albumName: "Single",
+            duration: 200,
+            instrumental: false,
+            plainLyrics: nil,
+            syncedLyrics: "[00:05.00]Exact song lyrics line"
+        )
+
+        let picked = LyricsService.selectBestOriginalLanguageCandidate(
+            from: [wrongSimilarCandidate, exactCandidate],
+            referenceText: "Artist A Love",
+            targetTitle: "Love",
+            targetArtist: "Artist A",
+            targetDuration: 200
+        )
+        XCTAssertEqual(picked?.id, 502, "Exact title match must strictly beat similar substring title match")
+    }
 }

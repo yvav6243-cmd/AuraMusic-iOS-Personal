@@ -889,9 +889,24 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private func isSameYouTubeFamily(_ a: MusicProviderType, _ b: MusicProviderType) -> Bool {
+        (a == .youtube || a == .youtubeMusic) && (b == .youtube || b == .youtubeMusic)
+    }
+
     private func taskMatches(_ item: DownloadTaskItem, track: UniversalTrack) -> Bool {
         if item.id == track.id { return true }
-        if !track.providerTrackID.isEmpty && item.track.providerTrackID == track.providerTrackID { return true }
+        let sameProviderScope = (item.track.provider == track.provider) || isSameYouTubeFamily(item.track.provider, track.provider)
+        if sameProviderScope &&
+            !track.providerTrackID.isEmpty &&
+            !item.track.providerTrackID.isEmpty {
+            if item.track.providerTrackID == track.providerTrackID {
+                return true
+            }
+            // Different IDs from the same provider must NEVER hijack each other via fuzzy metadata matching
+            if item.track.provider == track.provider {
+                return false
+            }
+        }
         return matcher.isSameSong(item.track, track)
     }
 
@@ -916,8 +931,8 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         return nil
     }
 
-    /// Resolves a downloaded local audio file for `track` by exact ID, matching `providerTrackID` (e.g. youtube ↔ youtubeMusic),
-    /// OR identical song metadata (`TrackMatchingEngine.isSameSong`), so even when online, offline files ALWAYS play first!
+    /// Resolves a downloaded local audio file for `track` by exact ID, matching same-family `providerTrackID` (e.g. youtube ↔ youtubeMusic),
+    /// OR strict cross-provider song identity (`TrackMatchingEngine.isSameSong`), so offline files NEVER mix up similar titles!
     public func completedLocalRelativePath(for track: UniversalTrack) -> String? {
         if let direct = track.localFileRelativePath, localFileExists(relativePath: direct) {
             return direct
@@ -925,18 +940,10 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         if let byID = completedLocalRelativePath(for: track.id) {
             return byID
         }
-        if !track.providerTrackID.isEmpty,
-           let byProviderID = tasks.first(where: {
-               $0.state == .completed && $0.track.providerTrackID == track.providerTrackID
-           }),
-           let rel = byProviderID.localRelativePath,
-           localFileExists(relativePath: rel) {
-            return rel
-        }
-        if let bySameSong = tasks.first(where: {
-            $0.state == .completed && matcher.isSameSong(track, $0.track)
+        if let matched = tasks.first(where: {
+            $0.state == .completed && taskMatches($0, track: track)
         }),
-           let rel = bySameSong.localRelativePath,
+           let rel = matched.localRelativePath,
            localFileExists(relativePath: rel) {
             return rel
         }
@@ -1160,8 +1167,8 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
 
         if targetVideoIDs.isEmpty {
             let query = "\(track.title) \(track.artist)"
-            if let ytMatches = try? await ytMusicProvider.searchTracks(query: query, limit: 3) {
-                for match in ytMatches where !match.providerTrackID.isEmpty {
+            if let ytMatches = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
+                for match in ytMatches where !match.providerTrackID.isEmpty && matcher.isSameSong(track, match) {
                     if !targetVideoIDs.contains(match.providerTrackID) {
                         targetVideoIDs.append(match.providerTrackID)
                     }
@@ -1181,12 +1188,14 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
             }
         }
 
-        // If primary YouTube track ID was region/age restricted, automatically try alternate YouTube Music audio uploads!
+        // If primary YouTube track ID was region/age restricted, automatically try alternate strictly matching YouTube Music audio uploads!
         if !candidates.contains(where: \.isProgressiveMP4),
            (track.provider == .youtubeMusic || track.provider == .youtube) {
             let query = "\(track.title) \(track.artist)"
-            if let backups = try? await ytMusicProvider.searchTracks(query: query, limit: 3) {
-                for backup in backups where !backup.providerTrackID.isEmpty && !targetVideoIDs.contains(backup.providerTrackID) {
+            if let backups = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
+                for backup in backups where !backup.providerTrackID.isEmpty
+                    && !targetVideoIDs.contains(backup.providerTrackID)
+                    && matcher.isSameSong(track, backup) {
                     let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: backup.providerTrackID)
                     for stream in resolved where !stream.isHLSManifest {
                         appendUnique(stream)

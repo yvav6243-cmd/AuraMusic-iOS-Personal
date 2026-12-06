@@ -871,11 +871,13 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             }
         }
 
-        // Pre-fetch backup audio videoIDs so if a clip is age/region restricted, we seamlessly switch to an alternate audio upload
+        // Pre-fetch strictly matching backup audio videoIDs so an age/region-restricted clip never switches to a different song
         Task {
             let query = "\(track.title) \(track.artist) audio"
             if let candidates = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
-                let backups = candidates.map(\.providerTrackID).filter { $0 != videoID }
+                let backups = candidates
+                    .filter { $0.providerTrackID != videoID && self.matcher.isSameSong(track, $0) }
+                    .map(\.providerTrackID)
                 await MainActor.run {
                     if self.currentTrack?.id == track.id {
                         self.fallbackYouTubeVideoIDs = backups
@@ -1385,10 +1387,14 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                 return
             }
             guard generation == playbackGeneration, !isUserPaused else { return }
-            // Try one alternate YouTube Music audio upload before falling back to WKWebView so Dynamic Island stays native
+            // Try one alternate YouTube Music audio upload (strictly matching same song!) before falling back to WKWebView
             let altQuery = "\(track.title) \(track.artist) official audio"
-            if let altCandidates = try? await ytMusicProvider.searchTracks(query: altQuery, limit: 3),
-               let alternate = altCandidates.first(where: { !$0.providerTrackID.isEmpty && $0.providerTrackID != track.providerTrackID }) {
+            if let altCandidates = try? await ytMusicProvider.searchTracks(query: altQuery, limit: 5),
+               let alternate = altCandidates.first(where: {
+                   !$0.providerTrackID.isEmpty
+                       && $0.providerTrackID != track.providerTrackID
+                       && matcher.isSameSong(track, $0)
+               }) {
                 guard generation == playbackGeneration, !isUserPaused else { return }
                 if await tryStartDirectAdFreeYouTubeAVStream(videoID: alternate.providerTrackID, for: track, generation: generation) {
                     Task {
@@ -1428,8 +1434,8 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         let query = "\(track.title) \(track.artist)"
 
         if soundCloudProvider.isConfigured,
-           let scCandidates = try? await soundCloudProvider.searchTracks(query: query, limit: 3),
-           let bestSC = scCandidates.first(where: { $0.streamURL != nil && $0.isStreamable }),
+           let scCandidates = try? await soundCloudProvider.searchTracks(query: query, limit: 5),
+           let bestSC = scCandidates.first(where: { $0.streamURL != nil && $0.isStreamable && matcher.isSameSong(track, $0) }),
            let streamURL = bestSC.streamURL {
             guard generation == playbackGeneration, !isUserPaused else { return true }
             if bestSC.duration > 35 {
@@ -1498,10 +1504,10 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     private func tryUpgradeToFullLengthStream(for track: UniversalTrack, generation: Int) async -> Bool {
         let query = "\(track.title) \(track.artist)"
 
-        // 1. If YouTube Music API is configured, resolve full studio track (preferring ad-free native AVPlayer first!)
+        // 1. If YouTube Music API is configured, resolve full studio track (strictly matching same song + ad-free native AVPlayer first!)
         if ProviderCredentialsStore.shared.hasConfiguredAPI(for: .youtubeMusic),
-           let ytCandidates = try? await ytMusicProvider.searchTracks(query: query, limit: 3),
-           let bestYT = ytCandidates.first {
+           let ytCandidates = try? await ytMusicProvider.searchTracks(query: query, limit: 5),
+           let bestYT = ytCandidates.first(where: { matcher.isSameSong(track, $0) }) {
             guard generation == playbackGeneration, !isUserPaused else { return true }
             if bestYT.duration > 35 {
                 self.duration = bestYT.duration
@@ -1534,8 +1540,8 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             return
         }
         let query = "\(track.title) \(track.artist)"
-        guard let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 2),
-              let firstMatch = appleMatches.first,
+        guard let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 5),
+              let firstMatch = appleMatches.first(where: { $0.artworkURL != nil && matcher.isSameSong(track, $0) }),
               let squareArtwork = firstMatch.artworkURL,
               currentTrack?.id == track.id else {
             return
@@ -1555,8 +1561,8 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         }
         guard generation == playbackGeneration, !isUserPaused else { return }
         let query = "\(track.title) \(track.artist)"
-        if let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 2),
-           let first = appleMatches.first,
+        if let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 5),
+           let first = appleMatches.first(where: { $0.previewURL != nil && matcher.isSameSong(track, $0) }),
            let preview = first.previewURL {
             guard generation == playbackGeneration, !isUserPaused else { return }
             startAVPlayer(
