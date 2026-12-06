@@ -564,9 +564,12 @@ public struct GroupedTrackResultCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
-                    Text(persistence.effectiveFormattedDuration(for: activeVariant))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    let formattedDur = persistence.effectiveFormattedDuration(for: activeVariant)
+                    if !formattedDur.isEmpty {
+                        Text(formattedDur)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()

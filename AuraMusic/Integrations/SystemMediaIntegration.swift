@@ -137,9 +137,11 @@ public final class AuraSystemVolumeContainerView: UIView {
             slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.24)
             SystemVolumeController.shared.registerSlider(slider)
         }
-        for subview in volumeView.subviews where subview is UIButton {
-            // AirPlay output picker already lives in the bottom control bar
+        // Hide any non-slider subviews created by MPVolumeView (AirPlay route button or AirPods route UILabel
+        // that would otherwise poke downward into the bottom player mode buttons!)
+        for subview in volumeView.subviews where Self.findSlider(in: subview) == nil {
             subview.isHidden = true
+            subview.alpha = 0
         }
     }
 

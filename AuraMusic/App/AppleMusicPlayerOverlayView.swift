@@ -9,6 +9,8 @@ private final class PlayerSheetDragController: ObservableObject {
     @Published var dragOffset: CGFloat = 0
 
     func openExpandedPlayer() {
+        // Dismiss any active Search keyboard so it never overlaps the bottom of the full-screen player
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         dragOffset = 0
         withAnimation(AuraTheme.springPlayerSheet) {
             UniversalAudioPlayerEngine.shared.isPlayerExpanded = true
@@ -50,13 +52,47 @@ private final class PlayerSheetDragController: ObservableObject {
     }
 }
 
-/// Thin GPU-only compositor shell that observes `dragOffset` so dragging at 120Hz ONLY updates CoreAnimation
-/// transform/opacity/corner-radius layers without EVER re-evaluating `MiniContent` or `SheetContent`!
-private struct PlayerSheetAnimatedFrame<MiniContent: View, SheetContent: View>: View {
+private struct PlayerSafeAreaInsetsPreferenceKey: PreferenceKey {
+    static var defaultValue: EdgeInsets { EdgeInsets() }
+    static func reduce(value: inout EdgeInsets, nextValue: () -> EdgeInsets) {
+        value = nextValue()
+    }
+}
+
+/// Thin GPU-only compositor shell for the Floating Mini-Player so dragging at 120Hz ONLY updates
+/// CoreAnimation transform/opacity without EVER re-evaluating `FloatingMiniPlayerBarView`.
+private struct PlayerMiniBarAnimatedShell<MiniContent: View>: View {
     let isExpanded: Bool
     let fullHeight: CGFloat
     @ObservedObject var dragController: PlayerSheetDragController
     let miniContent: MiniContent
+
+    var body: some View {
+        let activeDrag = max(0, dragController.dragOffset)
+        let dismissProgress = isExpanded ? min(1.0, activeDrag / max(fullHeight * 0.55, 1)) : 1.0
+        let miniOpacity = AppleMusicPlayerOverlayView.miniPlayerOpacity(
+            isExpanded: isExpanded,
+            dismissProgress: dismissProgress
+        )
+
+        miniContent
+            .padding(.horizontal, 12)
+            .padding(.bottom, AppleMusicPlayerOverlayView.miniPlayerBottomClearance)
+            .opacity(miniOpacity)
+            .scaleEffect(isExpanded ? (0.95 + 0.05 * dismissProgress) : 1.0, anchor: .bottom)
+            .offset(y: isExpanded ? (12 * (1.0 - dismissProgress)) : 0)
+            .allowsHitTesting(!isExpanded)
+    }
+}
+
+/// Thin GPU-only compositor shell for the True Edge-to-Edge Full-Screen Player Sheet.
+/// Mounted OUTSIDE the safe-area `GeometryReader` with `.ignoresSafeArea(.all)` and explicit physical
+/// window dimensions `(width: fullSize.width, height: fullSize.height)` + `.clipped()` so ZERO sliver
+/// of the TabBar, Home screen, or collapsed sheet can EVER stick out at the bottom or top!
+private struct PlayerFullScreenSheetAnimatedShell<SheetContent: View>: View {
+    let isExpanded: Bool
+    let fullSize: CGSize
+    @ObservedObject var dragController: PlayerSheetDragController
     let sheetContent: SheetContent
 
     var body: some View {
@@ -64,61 +100,83 @@ private struct PlayerSheetAnimatedFrame<MiniContent: View, SheetContent: View>: 
         let sheetOffsetY = AppleMusicPlayerOverlayView.sheetVerticalOffset(
             isExpanded: isExpanded,
             dragOffset: activeDrag,
-            screenHeight: fullHeight
+            screenHeight: fullSize.height
         )
-        let dismissProgress = isExpanded ? min(1.0, activeDrag / max(fullHeight * 0.55, 1)) : 1.0
+        let dismissProgress = isExpanded ? min(1.0, activeDrag / max(fullSize.height * 0.55, 1)) : 1.0
         let cardCornerRadius = AppleMusicPlayerOverlayView.sheetCornerRadius(
             isExpanded: isExpanded,
             dragOffset: activeDrag,
-            screenHeight: fullHeight
+            screenHeight: fullSize.height
         )
 
-        ZStack(alignment: .bottom) {
-            // Persistent Floating Mini-Player Bar: stays mounted cleanly in safe area so expanding/closing
-            // smoothly fades & settles it without ever shooting the artwork icon off to the screen edge!
-            miniContent
-                .padding(.horizontal, 12)
-                .padding(.bottom, 54)
-                .opacity(isExpanded ? min(1.0, dismissProgress * 1.35) : 1.0)
-                .scaleEffect(isExpanded ? (0.95 + 0.05 * dismissProgress) : 1.0, anchor: .bottom)
-                .offset(y: isExpanded ? (12 * (1.0 - dismissProgress)) : 0)
-                .allowsHitTesting(!isExpanded)
-                .zIndex(10)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .overlay {
-            ZStack(alignment: .bottom) {
-                // Soft dimming backdrop behind the sheet — lightens smoothly as user drags/closes
-                Color.black
-                    .opacity(isExpanded ? max(0, 0.48 * (1.0 - dismissProgress)) : 0)
-                    .allowsHitTesting(isExpanded)
-                    .zIndex(15)
+        ZStack(alignment: .top) {
+            // Soft dimming backdrop behind the sheet — lightens smoothly as user drags/closes
+            Color.black
+                .opacity(isExpanded ? max(0, 0.48 * (1.0 - dismissProgress)) : 0)
+                .frame(width: fullSize.width, height: fullSize.height)
+                .allowsHitTesting(isExpanded)
+                .zIndex(15)
 
-                // Permanently-mounted Full-Screen Player Sheet driven by continuous GPU offset(y:):
-                // guarantees 100% silky 120 FPS slide-up on open and slide-down on close — NEVER snaps or disappears abruptly!
-                sheetContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-                    .shadow(color: .black.opacity(isExpanded && activeDrag > 2 ? 0.42 : 0.0), radius: 26, y: -4)
-                    .offset(y: sheetOffsetY)
-                    .allowsHitTesting(isExpanded)
-                    .accessibilityHidden(!isExpanded)
-                    .zIndex(20)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .ignoresSafeArea()
+            // Permanently-mounted Edge-to-Edge Full-Screen Player Sheet driven by continuous GPU offset(y:):
+            // guarantees 100% silky 120 FPS slide-up/slide-down & full edge-to-edge coverage with ZERO bottom gap!
+            sheetContent
+                .frame(width: fullSize.width, height: fullSize.height)
+                .background(Color(red: 0.06, green: 0.06, blue: 0.09))
+                .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
+                .shadow(color: .black.opacity(isExpanded && activeDrag > 2 ? 0.42 : 0.0), radius: 26, y: -4)
+                .offset(y: sheetOffsetY)
+                .allowsHitTesting(isExpanded)
+                .accessibilityHidden(!isExpanded)
+                .zIndex(20)
         }
+        .frame(width: fullSize.width, height: fullSize.height, alignment: .top)
+        .clipped()
     }
 }
 
 // MARK: - Persistent Mini-Player & Expanded Full-Screen Player Container
 
+public struct ExpandedPlayerLayoutMetrics: Equatable, Sendable {
+    public let artworkSize: CGFloat
+    public let topGrabberPadding: CGFloat
+    public let grabberBottomPadding: CGFloat
+    public let controlsSpacing: CGFloat
+    public let bottomPadding: CGFloat
+    public let transportButtonSize: CGFloat
+    public let estimatedMinimumContentHeight: CGFloat
+}
+
 public struct AppleMusicPlayerOverlayView: View {
     @ObservedObject var player: UniversalAudioPlayerEngine = .shared
     @StateObject private var dragController = PlayerSheetDragController()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var measuredSafeInsets: EdgeInsets = Self.currentWindowSafeAreaInsets()
+
+    public static let miniPlayerBottomClearance: CGFloat = 54
+
+    /// Captures the actual rendered global window bounds of the edge-to-edge full-screen player sheet
+    /// so UIHostingController layout tests verify zero top/bottom safe-area gaps on real iOS Simulator.
+    @MainActor internal static var lastMeasuredFullScreenGlobalFrameForTesting: CGRect = .zero
+    @MainActor internal static var lastMeasuredSafeAreaInsetsForTesting: EdgeInsets = EdgeInsets()
 
     public init() {}
+
+    /// Reads the active key window's hardware safe-area insets on frame 0 so the expanded player
+    /// has exact Dynamic Island & Home Indicator padding immediately without any layout jump.
+    @MainActor
+    public static func currentWindowSafeAreaInsets() -> EdgeInsets {
+        let insets = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets ?? .zero
+        return EdgeInsets(
+            top: insets.top,
+            leading: insets.left,
+            bottom: insets.bottom,
+            trailing: insets.right
+        )
+    }
 
     /// Computes an ideal responsive 1:1 album cover size so the expanded player never clips or crowds
     /// controls on iPhone SE / mini (small screens) while staying lush and full-sized on 6.1" and Pro Max models.
@@ -126,6 +184,54 @@ public struct AppleMusicPlayerOverlayView: View {
         let widthBound = max(180, containerSize.width - 56)
         let heightBound = max(190, containerSize.height * 0.36)
         return min(340, min(widthBound, heightBound))
+    }
+
+    /// Computes exact responsive vertical layout metrics for the full-screen player so controls, scrubber,
+    /// volume bar, and bottom tabs ALWAYS fit cleanly inside `containerSize.height` across SE, mini, 6.1", and Pro Max.
+    public static func expandedPlayerLayoutMetrics(
+        for containerSize: CGSize,
+        safeTop: CGFloat,
+        safeBottom: CGFloat
+    ) -> ExpandedPlayerLayoutMetrics {
+        let isCompactHeight = containerSize.height < 740
+        let topGrabberPadding = max(safeTop, 14) + (isCompactHeight ? 4 : 6)
+        let grabberBottomPadding: CGFloat = isCompactHeight ? 8 : 12
+        let controlsSpacing: CGFloat = isCompactHeight ? 11 : 15
+        let bottomPadding = max(safeBottom, 16) + (isCompactHeight ? 6 : 10)
+        let transportButtonSize: CGFloat = isCompactHeight ? 68 : 76
+
+        let grabberChrome: CGFloat = topGrabberPadding + 5 + grabberBottomPadding
+        let lyricPillChrome: CGFloat = 54
+        let controlsChrome: CGFloat =
+            52 // trackTitleAndActionsRow
+            + 48 // ExpandedPlaybackScrubberView
+            + (transportButtonSize + 6) // primaryTransportControls
+            + 30 // volumeAndOutputSlider
+            + 40 // bottomModeToggleButtons
+            + (controlsSpacing * 4)
+            + bottomPadding
+            + 8 // Spacer(minLength: 8)
+
+        let availableForArtwork = max(160, containerSize.height - grabberChrome - lyricPillChrome - controlsChrome)
+        let basePreferred = preferredExpandedArtworkSize(for: containerSize)
+        let finalArtwork = min(basePreferred, availableForArtwork)
+        let estimatedMin = grabberChrome + finalArtwork + lyricPillChrome + controlsChrome
+
+        return ExpandedPlayerLayoutMetrics(
+            artworkSize: finalArtwork,
+            topGrabberPadding: topGrabberPadding,
+            grabberBottomPadding: grabberBottomPadding,
+            controlsSpacing: controlsSpacing,
+            bottomPadding: bottomPadding,
+            transportButtonSize: transportButtonSize,
+            estimatedMinimumContentHeight: estimatedMin
+        )
+    }
+
+    /// Computes mini-player visibility opacity: strictly `0.0` while expanded at rest so it can NEVER bleed through.
+    public static func miniPlayerOpacity(isExpanded: Bool, dismissProgress: Double) -> Double {
+        guard isExpanded else { return 1.0 }
+        return max(0.0, min(1.0, dismissProgress * 1.35))
     }
 
     /// Computes the continuous vertical sheet offset: `0` when resting expanded, `dragOffset` while pulling down,
@@ -198,44 +304,96 @@ public struct AppleMusicPlayerOverlayView: View {
     }
 
     public var body: some View {
-        GeometryReader { safeGeo in
-            let safeTop = safeGeo.safeAreaInsets.top
-            let safeBottom = safeGeo.safeAreaInsets.bottom
-            let fullWidth = max(safeGeo.size.width + safeGeo.safeAreaInsets.leading + safeGeo.safeAreaInsets.trailing, 320)
-            let fullHeight = max(safeGeo.size.height + safeTop + safeBottom, 568)
-            let isExpanded = player.isPlayerExpanded
+        let isExpanded = player.isPlayerExpanded
 
-            ZStack(alignment: .bottom) {
-                // Single persistent YouTube Music engine instance — kept inside screen bounds so iOS WebKit never throttles timers, 100% invisible
-                if let videoID = player.activeYouTubeVideoID {
-                    AuthorizedYouTubeIFramePlayerView(videoID: videoID)
-                        .frame(width: 8, height: 8)
-                        .opacity(0.005)
+        ZStack(alignment: .bottom) {
+            // 1. Single persistent hidden YouTube WebKit engine: 1x1 clear, clipped, zero visual footprint
+            if let videoID = player.activeYouTubeVideoID {
+                AuthorizedYouTubeIFramePlayerView(videoID: videoID)
+                    .frame(width: 1, height: 1)
+                    .clipped()
+                    .opacity(0.001)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .zIndex(-10)
+            }
+
+            // 2. Safe-area probe + Persistent Floating Mini-Player (strictly inside safe area above TabBar;
+            //    ignores keyboard so Search keyboard never shoves the mini-player or corrupts safeBottom!)
+            GeometryReader { safeGeo in
+                let safeInsets = EdgeInsets(
+                    top: safeGeo.safeAreaInsets.top,
+                    leading: safeGeo.safeAreaInsets.leading,
+                    bottom: safeGeo.safeAreaInsets.bottom,
+                    trailing: safeGeo.safeAreaInsets.trailing
+                )
+                let estFullHeight = max(safeGeo.size.height + safeInsets.top + safeInsets.bottom, 568)
+
+                ZStack(alignment: .bottom) {
+                    Color.clear
                         .allowsHitTesting(false)
-                        .zIndex(-10)
-                }
+                        .preference(key: PlayerSafeAreaInsetsPreferenceKey.self, value: safeInsets)
 
-                if let track = player.currentTrack {
-                    PlayerSheetAnimatedFrame(
+                    if let track = player.currentTrack {
+                        PlayerMiniBarAnimatedShell(
+                            isExpanded: isExpanded,
+                            fullHeight: estFullHeight,
+                            dragController: dragController,
+                            miniContent: FloatingMiniPlayerBarView(
+                                track: track,
+                                dragController: dragController
+                            )
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+            .ignoresSafeArea(.keyboard)
+            .zIndex(10)
+
+            // 3. TRUE EDGE-TO-EDGE Full-Screen Player Sheet Layer (OUTSIDE safe-area GeometryReader!)
+            //    Covers 100% of physical window bounds from top above Dynamic Island to bottom below Home Indicator
+            //    so NO TabBar sliver, Home screen edge, or collapsed sheet corner can EVER stick out!
+            if let track = player.currentTrack {
+                GeometryReader { fullGeo in
+                    let fullFrame = fullGeo.frame(in: .global)
+                    let fullSize = CGSize(
+                        width: max(fullGeo.size.width, 320),
+                        height: max(fullGeo.size.height, 568)
+                    )
+                    PlayerFullScreenSheetAnimatedShell(
                         isExpanded: isExpanded,
-                        fullHeight: fullHeight,
+                        fullSize: fullSize,
                         dragController: dragController,
-                        miniContent: FloatingMiniPlayerBarView(
-                            track: track,
-                            dragController: dragController
-                        ),
                         sheetContent: ExpandedFullScreenPlayerSheetView(
                             track: track,
-                            containerSize: CGSize(width: fullWidth, height: fullHeight),
-                            safeTop: safeTop,
-                            safeBottom: safeBottom,
+                            containerSize: fullSize,
+                            safeTop: measuredSafeInsets.top,
+                            safeBottom: measuredSafeInsets.bottom,
                             isVisible: isExpanded,
                             dragController: dragController
                         )
                     )
+                    .frame(width: fullSize.width, height: fullSize.height, alignment: .top)
+                    .clipped()
+                    .onAppear {
+                        Self.lastMeasuredFullScreenGlobalFrameForTesting = fullFrame
+                    }
+                    .onChange(of: fullFrame) { _, updatedFrame in
+                        Self.lastMeasuredFullScreenGlobalFrameForTesting = updatedFrame
+                    }
                 }
+                .ignoresSafeArea(.all)
+                .allowsHitTesting(isExpanded)
+                .zIndex(20)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .onPreferenceChange(PlayerSafeAreaInsetsPreferenceKey.self) { newInsets in
+            Self.lastMeasuredSafeAreaInsetsForTesting = newInsets
+            if measuredSafeInsets != newInsets {
+                measuredSafeInsets = newInsets
+            }
         }
         .onAppear {
             applyIdleTimerPolicy(keepScreenAwakeForLyrics)
@@ -415,7 +573,11 @@ private struct ExpandedFullScreenPlayerSheetView: View {
 
     var body: some View {
         let effectiveArt = persistence.effectiveArtworkURL(for: track) ?? track.artworkURL
-        let artworkSize = AppleMusicPlayerOverlayView.preferredExpandedArtworkSize(for: containerSize)
+        let metrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
+            for: containerSize,
+            safeTop: safeTop,
+            safeBottom: safeBottom
+        )
 
         ZStack {
             DynamicArtworkMeshBackground(artworkURL: effectiveArt, isAnimating: isVisible && player.isPlaying)
@@ -427,8 +589,8 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                     Capsule()
                         .fill(Color.white.opacity(0.42))
                         .frame(width: 40, height: 5)
-                        .padding(.top, max(safeTop, 14) + 6)
-                        .padding(.bottom, 12)
+                        .padding(.top, metrics.topGrabberPadding)
+                        .padding(.bottom, metrics.grabberBottomPadding)
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -450,24 +612,32 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                 Group {
                     switch player.activeOverlayTab {
                     case .none:
-                        standardArtworkCenterSection(track: track, artworkURL: effectiveArt, artworkSize: artworkSize)
+                        standardArtworkCenterSection(track: track, artworkURL: effectiveArt, artworkSize: metrics.artworkSize)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .contentShape(Rectangle())
                             .simultaneousGesture(dismissHandleDragGesture)
                             .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     case .lyrics:
                         SynchronizedLyricsView(player: player)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
                             .transition(.opacity)
                     case .upNext:
                         upNextQueueOverlaySection(track: track)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
                             .transition(.opacity)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(AuraTheme.springInteractive, value: player.activeOverlayTab)
 
-                Spacer(minLength: 8)
+                Color.clear
+                    .frame(height: 8)
+                    .allowsHitTesting(false)
 
                 // Track Info, Scrubber, Transport Controls & Bottom Mode Bar
-                VStack(spacing: 16) {
+                VStack(spacing: metrics.controlsSpacing) {
                     if player.activeOverlayTab == .none {
                         trackTitleAndActionsRow(track: track)
                             .transition(.opacity)
@@ -475,16 +645,18 @@ private struct ExpandedFullScreenPlayerSheetView: View {
 
                     ExpandedPlaybackScrubberView(track: track, player: player, isVisible: isVisible)
 
-                    primaryTransportControls
+                    primaryTransportControls(buttonDiameter: metrics.transportButtonSize)
 
                     volumeAndOutputSlider
 
                     bottomModeToggleButtons
                 }
                 .padding(.horizontal, 26)
-                .padding(.bottom, max(safeBottom, 16) + 10)
+                .padding(.bottom, metrics.bottomPadding)
             }
+            .frame(width: containerSize.width, height: containerSize.height, alignment: .top)
         }
+        .frame(width: containerSize.width, height: containerSize.height)
         .environment(\.colorScheme, .dark)
         .onChange(of: track.id) { _, _ in
             playPauseCooldownResetTask?.cancel()
@@ -743,7 +915,7 @@ private struct ExpandedFullScreenPlayerSheetView: View {
 
     // MARK: - Transport Controls
 
-    private var primaryTransportControls: some View {
+    private func primaryTransportControls(buttonDiameter: CGFloat) -> some View {
         HStack(spacing: 38) {
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -763,7 +935,7 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                 ZStack {
                     Circle()
                         .fill(Color.white.opacity(0.16))
-                        .frame(width: 76, height: 76)
+                        .frame(width: buttonDiameter, height: buttonDiameter)
                         .overlay(
                             Circle()
                                 .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
@@ -771,7 +943,7 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                         .shadow(color: .black.opacity(0.22), radius: 10, x: 0, y: 4)
 
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 36, weight: .bold))
+                        .font(.system(size: buttonDiameter * 0.47, weight: .bold))
                         .foregroundStyle(.white)
                         .offset(x: player.isPlaying ? 0 : 2)
                         .contentTransition(.symbolEffect(.replace))
@@ -780,11 +952,11 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                         ProgressView()
                             .tint(.white.opacity(0.85))
                             .scaleEffect(0.75)
-                            .offset(y: 27)
+                            .offset(y: buttonDiameter * 0.35)
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(width: 78, height: 78)
+                .frame(width: buttonDiameter + 2, height: buttonDiameter + 2)
                 .contentShape(Circle())
                 .opacity(isPlayPauseCoolingDown ? 0.72 : 1.0)
                 .animation(.easeInOut(duration: 0.15), value: isPlayPauseCoolingDown)
@@ -989,6 +1161,18 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.03),
+                            .init(color: .black, location: 0.92),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
             }
         }
     }

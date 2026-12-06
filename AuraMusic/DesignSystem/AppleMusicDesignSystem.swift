@@ -14,8 +14,8 @@ public enum AuraTheme {
     public static let horizontalMargin: CGFloat = 20
 
     public static let springInteractive = Animation.spring(response: 0.38, dampingFraction: 0.86, blendDuration: 0.08)
-    public static let springPlayerSheet = Animation.spring(response: 0.44, dampingFraction: 0.89, blendDuration: 0.08)
-    public static let springPlayerDismiss = Animation.spring(response: 0.46, dampingFraction: 0.92, blendDuration: 0.06)
+    public static let springPlayerSheet = Animation.spring(response: 0.44, dampingFraction: 0.94, blendDuration: 0.08)
+    public static let springPlayerDismiss = Animation.spring(response: 0.46, dampingFraction: 0.94, blendDuration: 0.06)
     public static let springBouncy = Animation.spring(response: 0.36, dampingFraction: 0.78, blendDuration: 0.08)
     public static let springSnappy = Animation.spring(response: 0.28, dampingFraction: 0.86, blendDuration: 0.05)
 }

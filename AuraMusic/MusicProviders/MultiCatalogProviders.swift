@@ -1769,6 +1769,7 @@ public struct AuthorizedYouTubeIFramePlayerView: UIViewRepresentable {
         webView.scrollView.isScrollEnabled = false
         webView.isOpaque = false
         webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
         coordinator.webView = webView
         if YouTubeAdBlockerRuleManager.shared.compiledRuleList == nil {
             Task { @MainActor [weak webView] in

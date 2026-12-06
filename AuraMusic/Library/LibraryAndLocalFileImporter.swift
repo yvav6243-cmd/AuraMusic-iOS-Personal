@@ -273,14 +273,9 @@ public struct LibraryTabView: View {
                     .padding(.vertical, 6)
                 }
                 .listRowSeparator(.hidden)
-
-                // Bottom Spacer for Floating Mini-Player
-                Section {
-                    Spacer().frame(height: 80)
-                        .listRowBackground(Color.clear)
-                }
             }
             .listStyle(.plain)
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .navigationTitle("Library")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1049,6 +1044,7 @@ public struct ListeningReplayStatsView: View {
                 }
             }
         }
+        .contentMargins(.bottom, 88, for: .scrollContent)
         .navigationTitle("Replay & Stats")
     }
 
@@ -1100,17 +1096,37 @@ public struct TrackRowView: View {
         persistence.effectiveArtworkURL(for: track)
     }
 
-    private var trackSubtitle: String {
-        let dur = persistence.effectiveFormattedDuration(for: track)
-        let cleanAlbum = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func formattedTrackSubtitle(
+        artist: String,
+        album: String,
+        formattedDuration: String
+    ) -> String {
+        var parts: [String] = []
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanArtist.isEmpty {
+            parts.append(cleanArtist)
+        }
+        let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
         let showAlbum = !cleanAlbum.isEmpty
             && cleanAlbum.caseInsensitiveCompare("Single") != .orderedSame
             && !cleanAlbum.localizedCaseInsensitiveContains("YouTube")
             && !cleanAlbum.localizedCaseInsensitiveContains("Audius")
         if showAlbum {
-            return "\(track.artist) • \(cleanAlbum) • \(dur)"
+            parts.append(cleanAlbum)
         }
-        return "\(track.artist) • \(dur)"
+        let cleanDur = formattedDuration.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanDur.isEmpty {
+            parts.append(cleanDur)
+        }
+        return parts.joined(separator: " • ")
+    }
+
+    private var trackSubtitle: String {
+        Self.formattedTrackSubtitle(
+            artist: track.artist,
+            album: track.album,
+            formattedDuration: persistence.effectiveFormattedDuration(for: track)
+        )
     }
 
     public var body: some View {

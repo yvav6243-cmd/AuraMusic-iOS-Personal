@@ -2,6 +2,8 @@ import AVFoundation
 import Combine
 import MediaPlayer
 import QuartzCore
+import SwiftUI
+import UIKit
 import WebKit
 import XCTest
 @testable import AuraMusic
@@ -3742,5 +3744,161 @@ final class AuraMusicCoreTests: XCTestCase {
         )
         XCTAssertEqual(radioStation.formattedDuration, "LIVE", "Live radio stations MUST still display 'LIVE'")
         XCTAssertEqual(PersistenceController.shared.effectiveFormattedDuration(for: radioStation), "LIVE")
+    }
+
+    // MARK: - Edge-to-Edge Full-Screen Player Layout, Zero Bottom Gap & UI Polish Tests
+
+    @MainActor
+    func testFullScreenPlayerSheetCoversFullWindowEdgeToEdgeWithZeroBottomGapInLiveUIHostingController() async throws {
+        let engine = UniversalAudioPlayerEngine.shared
+        let testTrack = UniversalTrack(
+            provider: .localFile,
+            providerTrackID: "layout-edge-to-edge-1",
+            title: "Blinding Lights",
+            artist: "The Weeknd",
+            album: "After Hours",
+            duration: 200.0,
+            isStreamable: true
+        )
+
+        AppleMusicPlayerOverlayView.lastMeasuredFullScreenGlobalFrameForTesting = .zero
+        AppleMusicPlayerOverlayView.lastMeasuredSafeAreaInsetsForTesting = EdgeInsets()
+
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first
+        let window: UIWindow
+        if let activeScene {
+            window = UIWindow(windowScene: activeScene)
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        }
+        window.windowLevel = .alert + 1
+
+        let hosting = UIHostingController(rootView: RootAppleMusicTabView())
+        if window.safeAreaInsets.top < 1 && window.safeAreaInsets.bottom < 1 {
+            hosting.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        }
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+
+        defer {
+            engine.isPlayerExpanded = false
+            engine.pause()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        engine.play(testTrack, queue: [testTrack])
+        engine.isPlayerExpanded = true
+
+        window.setNeedsLayout()
+        window.layoutIfNeeded()
+        hosting.view.setNeedsLayout()
+        hosting.view.layoutIfNeeded()
+
+        let expectedBounds = hosting.view.bounds
+        XCTAssertGreaterThan(expectedBounds.width, 300)
+        XCTAssertGreaterThan(expectedBounds.height, 600)
+
+        var measuredFrame = AppleMusicPlayerOverlayView.lastMeasuredFullScreenGlobalFrameForTesting
+        for _ in 0..<20 {
+            if abs(measuredFrame.height - expectedBounds.height) <= 1.0 && measuredFrame.width > 300 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            window.layoutIfNeeded()
+            hosting.view.layoutIfNeeded()
+            measuredFrame = AppleMusicPlayerOverlayView.lastMeasuredFullScreenGlobalFrameForTesting
+        }
+
+        // Full-screen player MUST start at y=0 and reach all the way to expectedBounds.height
+        // (ZERO bottom safe-area gap where TabBar / underlying content could stick out!)
+        XCTAssertEqual(measuredFrame.minY, 0, accuracy: 1.0, "Full-screen player MUST reach the very top edge (y=0)")
+        XCTAssertEqual(
+            measuredFrame.maxY,
+            expectedBounds.height,
+            accuracy: 1.0,
+            "Full-screen player MUST reach the very bottom edge (\(expectedBounds.height)) with ZERO bottom sliver"
+        )
+        XCTAssertEqual(measuredFrame.width, expectedBounds.width, accuracy: 1.0)
+        XCTAssertEqual(measuredFrame.height, expectedBounds.height, accuracy: 1.0)
+    }
+
+    func testExpandedPlayerLayoutMetricsFitStrictlyInsideEveryiPhoneScreenWithoutBottomClipping() {
+        let screens: [(name: String, size: CGSize, safeTop: CGFloat, safeBottom: CGFloat)] = [
+            ("iPhone SE", CGSize(width: 375, height: 667), 20, 0),
+            ("iPhone 13 mini", CGSize(width: 375, height: 812), 50, 34),
+            ("iPhone 15 Pro", CGSize(width: 393, height: 852), 59, 34),
+            ("iPhone 16 Pro Max", CGSize(width: 440, height: 956), 62, 34)
+        ]
+
+        for screen in screens {
+            let metrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
+                for: screen.size,
+                safeTop: screen.safeTop,
+                safeBottom: screen.safeBottom
+            )
+            XCTAssertLessThanOrEqual(
+                metrics.estimatedMinimumContentHeight,
+                screen.size.height,
+                "\(screen.name): Full-screen player chrome + artwork MUST fit strictly within screen height without pushing bottom controls off-screen"
+            )
+            XCTAssertGreaterThanOrEqual(metrics.artworkSize, 160, "\(screen.name): Artwork must remain clearly visible")
+            XCTAssertLessThanOrEqual(metrics.artworkSize, 340, "\(screen.name): Artwork must stay cleanly bounded")
+            XCTAssertGreaterThanOrEqual(metrics.topGrabberPadding, screen.safeTop + 4, "\(screen.name): Grabber must clear status bar / Dynamic Island")
+            XCTAssertGreaterThanOrEqual(metrics.bottomPadding, screen.safeBottom + 6, "\(screen.name): Bottom buttons must clear Home Indicator")
+        }
+
+        // Verify Mini-Player is 100% invisible when expanded at rest and clears the 49pt TabBar when collapsed
+        XCTAssertEqual(AppleMusicPlayerOverlayView.miniPlayerOpacity(isExpanded: true, dismissProgress: 0.0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(AppleMusicPlayerOverlayView.miniPlayerOpacity(isExpanded: false, dismissProgress: 1.0), 1.0, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(AppleMusicPlayerOverlayView.miniPlayerBottomClearance, 54.0)
+    }
+
+    @MainActor
+    func testVolumeSliderContainerHidesStrayRouteLabelsAndButtonsBelowSlider() {
+        let container = AuraSystemVolumeContainerView(frame: CGRect(x: 0, y: 0, width: 280, height: 30))
+
+        // Simulate a stray Bluetooth/AirPods route label & route button added by MPVolumeView below the slider
+        let strayRouteLabel = UILabel(frame: CGRect(x: 40, y: 26, width: 180, height: 18))
+        strayRouteLabel.text = "AirPods Pro"
+        let strayRouteButton = UIButton(frame: CGRect(x: 245, y: 2, width: 28, height: 24))
+        container.volumeView.addSubview(strayRouteLabel)
+        container.volumeView.addSubview(strayRouteButton)
+
+        container.setNeedsLayout()
+        container.layoutIfNeeded()
+
+        XCTAssertTrue(strayRouteLabel.isHidden, "Stray MPVolumeView route label MUST be hidden so it never pokes below the volume bar")
+        XCTAssertEqual(strayRouteLabel.alpha, 0.0, accuracy: 0.001)
+        XCTAssertTrue(strayRouteButton.isHidden, "Stray MPVolumeView route button MUST be hidden")
+        XCTAssertEqual(strayRouteButton.alpha, 0.0, accuracy: 0.001)
+        XCTAssertTrue(container.volumeView.showsVolumeSlider)
+        XCTAssertEqual(container.volumeView.frame.height, 28, accuracy: 0.5)
+    }
+
+    func testTrackRowSubtitleNeverShowsDanglingBulletWhenDurationIsUnknown() {
+        XCTAssertEqual(
+            TrackRowView.formattedTrackSubtitle(artist: "The Weeknd", album: "After Hours", formattedDuration: "3:20"),
+            "The Weeknd • After Hours • 3:20"
+        )
+        XCTAssertEqual(
+            TrackRowView.formattedTrackSubtitle(artist: "The Weeknd", album: "After Hours", formattedDuration: ""),
+            "The Weeknd • After Hours",
+            "Unknown duration MUST NOT leave a trailing bullet separator"
+        )
+        XCTAssertEqual(
+            TrackRowView.formattedTrackSubtitle(artist: "The Weeknd", album: "Single", formattedDuration: ""),
+            "The Weeknd"
+        )
+        XCTAssertEqual(
+            TrackRowView.formattedTrackSubtitle(artist: "The Weeknd", album: "YouTube Music", formattedDuration: ""),
+            "The Weeknd"
+        )
+        XCTAssertEqual(
+            TrackRowView.formattedTrackSubtitle(artist: "Aura 1", album: "Radio", formattedDuration: "LIVE"),
+            "Aura 1 • Radio • LIVE"
+        )
     }
 }
