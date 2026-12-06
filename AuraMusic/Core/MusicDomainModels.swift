@@ -289,7 +289,9 @@ public struct UniversalTrack: Identifiable, Codable, Hashable, Sendable {
     }
 
     public var formattedDuration: String {
-        guard duration > 0 && duration.isFinite else { return "LIVE" }
+        guard duration > 0 && duration.isFinite else {
+            return provider == .radio ? "LIVE" : ""
+        }
         let totalSeconds = Int(duration.rounded())
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60

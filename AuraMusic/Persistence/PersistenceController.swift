@@ -759,7 +759,11 @@ public final class PersistenceController: ObservableObject {
     }
 
     public func effectiveFormattedDuration(for track: UniversalTrack) -> String {
-        TrackTrimRange.formatClock(effectiveDuration(for: track))
+        let dur = effectiveDuration(for: track)
+        guard dur > 0 && dur.isFinite else {
+            return track.provider == .radio ? "LIVE" : ""
+        }
+        return TrackTrimRange.formatClock(dur)
     }
 
     public func setTrimRange(_ range: TrackTrimRange?, for track: UniversalTrack) {

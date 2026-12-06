@@ -91,55 +91,172 @@ public enum YouTubeInnertubeAudioResolver {
     public static let iosUserAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)"
     public static let androidVRClientVersion = "1.61.48"
     public static let androidVRUserAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    public static let tvEmbeddedClientVersion = "2.0"
+    public static let tvEmbeddedUserAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
 
-    private struct InnertubeClientProfile {
+    private struct InnertubeClientProfile: Sendable {
+        let clientName: String
+        let clientNameHeaderID: String
+        let clientVersion: String
         let userAgent: String
-        let clientContext: [String: Any]
+        let androidSdkVersion: Int?
+        let deviceMake: String?
+        let deviceModel: String?
+        let osName: String?
+        let osVersion: String?
+        let origin: String?
+        let embedURL: String?
+
+        func makeClientContext() -> [String: Any] {
+            var ctx: [String: Any] = [
+                "clientName": clientName,
+                "clientVersion": clientVersion,
+                "hl": "en",
+                "gl": "US"
+            ]
+            if let androidSdkVersion { ctx["androidSdkVersion"] = androidSdkVersion }
+            if let deviceMake { ctx["deviceMake"] = deviceMake }
+            if let deviceModel { ctx["deviceModel"] = deviceModel }
+            if let osName { ctx["osName"] = osName }
+            if let osVersion { ctx["osVersion"] = osVersion }
+            return ctx
+        }
+
+        func makePayload(videoID: String) -> [String: Any] {
+            var context: [String: Any] = ["client": makeClientContext()]
+            if let embedURL {
+                context["thirdParty"] = ["embedUrl": embedURL]
+            }
+            return [
+                "videoId": videoID,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": context
+            ]
+        }
+
+        func makeRequestHeaders() -> [String: String] {
+            var headers: [String: String] = [
+                "Content-Type": "application/json",
+                "User-Agent": userAgent,
+                "X-YouTube-Client-Name": clientNameHeaderID,
+                "X-YouTube-Client-Version": clientVersion
+            ]
+            if let origin {
+                headers["Origin"] = origin
+            }
+            return headers
+        }
+
+        func makeStreamHeaders() -> [String: String] {
+            var headers: [String: String] = [
+                "User-Agent": userAgent,
+                "Accept": "*/*"
+            ]
+            if let origin {
+                headers["Origin"] = origin
+                headers["Referer"] = "\(origin)/"
+            }
+            return headers
+        }
     }
 
     private static var clientProfiles: [InnertubeClientProfile] {
         [
-            // 1. ANDROID client: ultra-fast HTTP-200 progressive itag=18 + adaptive audio/mp4 (itag=140)
+            // 1. ANDROID_VR client: un-gated direct HTTP-200 progressive MP4 & adaptive audio/mp4 (no PO-token 403!)
             InnertubeClientProfile(
-                userAgent: androidUserAgent,
-                clientContext: [
-                    "clientName": "ANDROID",
-                    "clientVersion": androidClientVersion,
-                    "androidSdkVersion": 34,
-                    "osName": "Android",
-                    "osVersion": "14",
-                    "hl": "en",
-                    "gl": "US"
-                ]
+                clientName: "ANDROID_VR",
+                clientNameHeaderID: "28",
+                clientVersion: androidVRClientVersion,
+                userAgent: androidVRUserAgent,
+                androidSdkVersion: 32,
+                deviceMake: "Oculus",
+                deviceModel: "Quest 3",
+                osName: "Android",
+                osVersion: "12L",
+                origin: nil,
+                embedURL: nil
             ),
             // 2. IOS client: native Apple HLS (.m3u8) + direct audio/mp4 signed specifically for AVPlayer!
             InnertubeClientProfile(
+                clientName: "IOS",
+                clientNameHeaderID: "5",
+                clientVersion: iosClientVersion,
                 userAgent: iosUserAgent,
-                clientContext: [
-                    "clientName": "IOS",
-                    "clientVersion": iosClientVersion,
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.0.22D63",
-                    "hl": "en",
-                    "gl": "US"
-                ]
+                androidSdkVersion: nil,
+                deviceMake: "Apple",
+                deviceModel: "iPhone16,2",
+                osName: "iPhone",
+                osVersion: "18.3.0.22D63",
+                origin: nil,
+                embedURL: nil
             ),
-            // 3. ANDROID_VR client: un-gated fallback whenever ANDROID/IOS gets rate-limited or region-checked
+            // 3. ANDROID client: fast progressive itag=18 + adaptive audio/mp4 (itag=140)
             InnertubeClientProfile(
-                userAgent: androidVRUserAgent,
-                clientContext: [
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": androidVRClientVersion,
-                    "androidSdkVersion": 32,
-                    "osName": "Android",
-                    "osVersion": "12L",
-                    "hl": "en",
-                    "gl": "US"
-                ]
+                clientName: "ANDROID",
+                clientNameHeaderID: "3",
+                clientVersion: androidClientVersion,
+                userAgent: androidUserAgent,
+                androidSdkVersion: 34,
+                deviceMake: nil,
+                deviceModel: nil,
+                osName: "Android",
+                osVersion: "14",
+                origin: nil,
+                embedURL: nil
+            ),
+            // 4. TVHTML5_SIMPLY_EMBEDDED_PLAYER: un-gated fallback for music-label / age-gated tracks
+            InnertubeClientProfile(
+                clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientNameHeaderID: "85",
+                clientVersion: tvEmbeddedClientVersion,
+                userAgent: tvEmbeddedUserAgent,
+                androidSdkVersion: nil,
+                deviceMake: nil,
+                deviceModel: nil,
+                osName: nil,
+                osVersion: nil,
+                origin: "https://www.youtube.com",
+                embedURL: "https://www.youtube.com/"
             )
         ]
+    }
+
+    /// Exposes the exact Innertube HTTP request headers used for each YouTube client profile.
+    public static func innertubeClientHeaders(for clientName: String) -> [String: String] {
+        guard let profile = clientProfiles.first(where: { $0.clientName.caseInsensitiveCompare(clientName) == .orderedSame }) else {
+            return [:]
+        }
+        return profile.makeRequestHeaders()
+    }
+
+    /// Merges candidate batches from multiple YouTube Innertube clients in priority order without losing fallback clients.
+    /// Keeps download-optimal order: compact progressive `itag=18` first -> other progressive MP4 -> pure `audio/mp4` -> Apple HLS `.m3u8`.
+    public static func mergeClientCandidateBatches(_ batches: [[ResolvedAudioStreamCandidate]]) -> [ResolvedAudioStreamCandidate] {
+        var progressive18: [ResolvedAudioStreamCandidate] = []
+        var otherProgressive: [ResolvedAudioStreamCandidate] = []
+        var adaptiveAudio: [ResolvedAudioStreamCandidate] = []
+        var hlsManifests: [ResolvedAudioStreamCandidate] = []
+        var seenURLs = Set<URL>()
+
+        for batch in batches {
+            for candidate in batch {
+                guard !seenURLs.contains(candidate.url) else { continue }
+                seenURLs.insert(candidate.url)
+                if candidate.isHLSManifest {
+                    hlsManifests.append(candidate)
+                } else if candidate.isProgressiveMP4 {
+                    if candidate.itag == 18 {
+                        progressive18.append(candidate)
+                    } else {
+                        otherProgressive.append(candidate)
+                    }
+                } else {
+                    adaptiveAudio.append(candidate)
+                }
+            }
+        }
+        return progressive18 + otherProgressive + adaptiveAudio + hlsManifests
     }
 
     public static func resolvePlayableStreams(videoID: String, timeoutSeconds: TimeInterval = 10.0) async -> [ResolvedAudioStreamCandidate] {
@@ -150,25 +267,34 @@ public enum YouTubeInnertubeAudioResolver {
             return []
         }
 
-        var collected: [ResolvedAudioStreamCandidate] = []
-        let perClientTimeout = max(3.5, min(timeoutSeconds, 6.0))
+        let profiles = clientProfiles
+        let perClientTimeout = max(3.5, min(timeoutSeconds, 6.5))
 
-        for profile in clientProfiles {
-            let batch = await fetchStreams(
-                videoID: safeVideoID,
-                endpoint: endpoint,
-                profile: profile,
-                timeoutSeconds: perClientTimeout
-            )
-            for candidate in batch where !collected.contains(where: { $0.url == candidate.url }) {
-                collected.append(candidate)
+        // Query all Innertube client profiles concurrently (~300ms wall-clock) so a broken/403 client NEVER blocks
+        // working ANDROID_VR / IOS / TV_EMBEDDED streams from being collected!
+        let orderedBatches: [[ResolvedAudioStreamCandidate]] = await withTaskGroup(
+            of: (Int, [ResolvedAudioStreamCandidate]).self
+        ) { group in
+            for (index, profile) in profiles.enumerated() {
+                group.addTask {
+                    let batch = await fetchStreams(
+                        videoID: safeVideoID,
+                        endpoint: endpoint,
+                        profile: profile,
+                        timeoutSeconds: perClientTimeout
+                    )
+                    return (index, batch)
+                }
             }
-            // Stop early as soon as we have a direct progressive MP4 or pure audio/mp4 stream
-            if collected.contains(where: { $0.isProgressiveMP4 || (!$0.isHLSManifest && $0.mimeType.contains("audio/mp4")) }) {
-                break
+
+            var resultsByIndex = Array(repeating: [ResolvedAudioStreamCandidate](), count: profiles.count)
+            for await (idx, batch) in group {
+                resultsByIndex[idx] = batch
             }
+            return resultsByIndex
         }
-        return collected
+
+        return mergeClientCandidateBatches(orderedBatches)
     }
 
     private static func fetchStreams(
@@ -177,14 +303,7 @@ public enum YouTubeInnertubeAudioResolver {
         profile: InnertubeClientProfile,
         timeoutSeconds: TimeInterval
     ) async -> [ResolvedAudioStreamCandidate] {
-        let payload: [String: Any] = [
-            "videoId": videoID,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "context": [
-                "client": profile.clientContext
-            ]
-        ]
+        let payload = profile.makePayload(videoID: videoID)
 
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
             return []
@@ -194,15 +313,16 @@ public enum YouTubeInnertubeAudioResolver {
         request.httpMethod = "POST"
         request.httpBody = bodyData
         request.timeoutInterval = timeoutSeconds
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
+        for (key, value) in profile.makeRequestHeaders() {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return []
             }
-            return parsePlayerResponseJSON(data, headers: ["User-Agent": profile.userAgent])
+            return parsePlayerResponseJSON(data, headers: profile.makeStreamHeaders())
         } catch {
             return []
         }
@@ -364,8 +484,8 @@ private final class NativeAudioFileDownloader: NSObject, URLSessionDownloadDeleg
         lock.lock()
         self.continuation = continuation
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 90
         config.waitsForConnectivity = false
         let queue = OperationQueue()
         queue.name = "com.auramusic.offline.download"
@@ -595,19 +715,25 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
             var seen = {};
             function reportURL(rawUrl, kind) {
               if (!rawUrl || typeof rawUrl !== 'string') return;
-              if (rawUrl.indexOf('googlevideo.com/videoplayback') === -1) return;
+              var isHLS = (kind === 'hls') || rawUrl.indexOf('manifest.googlevideo.com') !== -1 || rawUrl.indexOf('.m3u8') !== -1;
+              if (!isHLS && rawUrl.indexOf('googlevideo.com/videoplayback') === -1) return;
               var mp = document.getElementById('movie_player');
               if (mp && (mp.classList.contains('ad-showing') || mp.classList.contains('ad-interrupting'))) return;
-              var clean = rawUrl.replace(/&range=[^&]+/g, '').replace(/&rn=[^&]+/g, '').replace(/&rbuf=[^&]+/g, '').replace(/&ump=[^&]+/g, '').replace(/&srfvp=[^&]+/g, '');
+              var clean = isHLS
+                ? rawUrl
+                : rawUrl.replace(/&range=[^&]+/g, '').replace(/&rn=[^&]+/g, '').replace(/&rbuf=[^&]+/g, '').replace(/&ump=[^&]+/g, '').replace(/&srfvp=[^&]+/g, '');
               if (seen[clean]) return;
               seen[clean] = true;
               if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.auraExtract) {
-                window.webkit.messageHandlers.auraExtract.postMessage({ url: clean, kind: kind });
+                window.webkit.messageHandlers.auraExtract.postMessage({ url: clean, kind: isHLS ? 'hls' : kind });
               }
             }
 
             function inspectStreamingData(sd) {
               if (!sd || typeof sd !== 'object') return;
+              if (sd.hlsManifestUrl && typeof sd.hlsManifestUrl === 'string') {
+                reportURL(sd.hlsManifestUrl, 'hls');
+              }
               var adaptive = sd.adaptiveFormats || [];
               for (var i = 0; i < adaptive.length; i++) {
                 var f = adaptive[i];
@@ -626,6 +752,10 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
 
             function classifyAndReport(u) {
               if (!u || typeof u !== 'string') return;
+              if (u.indexOf('manifest.googlevideo.com') !== -1 || u.indexOf('.m3u8') !== -1) {
+                reportURL(u, 'hls');
+                return;
+              }
               if (u.indexOf('googlevideo.com/videoplayback') === -1) return;
               if (u.indexOf('mime=audio/mp4') !== -1 || u.indexOf('mime%3Daudio%2Fmp4') !== -1) {
                 reportURL(u, 'audio_mp4');
@@ -680,7 +810,8 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
         final class MessageReceiver: NSObject, WKScriptMessageHandler {
             var audioMP4: [URL] = []
             var videoMP4: [URL] = []
-            var onStrongCandidate: (() -> Void)?
+            var hlsManifests: [URL] = []
+            var onStrongCandidate: ((UInt64) -> Void)?
 
             func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
                 guard let dict = message.body as? [String: Any],
@@ -691,9 +822,13 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
                 }
                 if kind == "audio_mp4" {
                     if !audioMP4.contains(url) { audioMP4.append(url) }
-                    onStrongCandidate?()
+                    onStrongCandidate?(450_000_000)
                 } else if kind == "video_mp4" {
                     if !videoMP4.contains(url) { videoMP4.append(url) }
+                    onStrongCandidate?(450_000_000)
+                } else if kind == "hls" {
+                    if !hlsManifests.contains(url) { hlsManifests.append(url) }
+                    onStrongCandidate?(950_000_000)
                 }
             }
         }
@@ -726,19 +861,23 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             var resumed = false
             var timeoutTask: Task<Void, Never>?
+            var settleTask: Task<Void, Never>?
 
             let finish: @MainActor () -> Void = {
                 guard !resumed else { return }
                 resumed = true
                 timeoutTask?.cancel()
+                settleTask?.cancel()
                 receiver.onStrongCandidate = nil
                 cont.resume()
             }
 
-            receiver.onStrongCandidate = {
-                // Give 450ms for any secondary progressive MP4 URL to arrive as backup, then finish immediately!
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 450_000_000)
+            receiver.onStrongCandidate = { delayNs in
+                // Give brief settle window for higher-priority progressive MP4 / audio_mp4 to arrive, then finish fast!
+                guard settleTask == nil || delayNs < 600_000_000 else { return }
+                settleTask?.cancel()
+                settleTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: delayNs)
                     finish()
                 }
             }
@@ -758,9 +897,9 @@ public final class YouTubeWebKitAudioExtractor: NSObject {
             ? nil
             : relevantCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
 
-        // Prefer progressive video/mp4 (doesn't hit PO-token 403 on plain GET!) before adaptive audio/mp4
-        let combined = receiver.videoMP4 + receiver.audioMP4
-        if let firstAudio = receiver.audioMP4.first {
+        // Prefer progressive video/mp4 (doesn't hit PO-token 403 on plain GET!) -> adaptive audio/mp4 -> Apple HLS .m3u8
+        let combined = receiver.videoMP4 + receiver.audioMP4 + receiver.hlsManifests
+        if let firstAudio = receiver.audioMP4.first ?? receiver.hlsManifests.first {
             UniversalAudioPlayerEngine.shared.recordCapturedYouTubeAudioStreamURL(firstAudio, forVideoID: safeVideoID)
         }
         return ExtractedYouTubeAudioResult(candidateURLs: combined, cookieHeader: cookieHeader)
@@ -783,6 +922,7 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
     private let downloadsDirectoryName = "AuraDownloads"
     private let audiusProvider = AudiusProvider()
     private let ytMusicProvider = YouTubeMusicProvider(providerType: .youtubeMusic)
+    private let ytVideoProvider = YouTubeMusicProvider(providerType: .youtube)
     private let matcher = TrackMatchingEngine()
 
     private override init() {
@@ -963,6 +1103,22 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         return (completed, active, tracks.count)
     }
 
+    /// Returns true if a URL is a known 30-second preview endpoint (Apple iTunes / Spotify preview).
+    nonisolated public static func isPreviewOnlyURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        if host.contains("audio-ssl.itunes.apple.com") {
+            return true
+        }
+        if host.contains("p.scdn.co") && path.contains("mp3-preview") {
+            return true
+        }
+        if host.contains("mzstatic.com") && (path.contains("plus.aac.p.m4a") || path.contains("/preview")) {
+            return true
+        }
+        return false
+    }
+
     /// Strictly rejects 30-second previews or 15-second ad clips whenever the track is a full-length song (>= 60s).
     nonisolated public static func isFullLengthDurationValid(
         actualDuration: TimeInterval,
@@ -974,6 +1130,95 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
             return actualDuration >= 45.0
         }
         return true
+    }
+
+    /// Parses an HLS master manifest (`.m3u8`) and returns the best pure-audio rendition URL (`#EXT-X-MEDIA:TYPE=AUDIO`)
+    /// or, if none is separated, the smallest-bandwidth muxed variant URL (fast download + full AAC audio).
+    nonisolated public static func parseHLSMasterAudioPlaylistURL(from manifestText: String, baseURL: URL) -> URL? {
+        let lines = manifestText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var defaultAudioURL: URL?
+        var fallbackAudioURL: URL?
+
+        for line in lines where line.hasPrefix("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            guard let uriRange = line.range(of: "URI=\"") else { continue }
+            let afterURI = line[uriRange.upperBound...]
+            guard let endQuote = afterURI.firstIndex(of: "\"") else { continue }
+            let rawURI = String(afterURI[..<endQuote])
+            guard let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL else { continue }
+            if line.contains("DEFAULT=YES") {
+                defaultAudioURL = resolved
+            }
+            fallbackAudioURL = resolved
+        }
+
+        if let audioURL = defaultAudioURL ?? fallbackAudioURL {
+            return audioURL
+        }
+
+        // Otherwise pick the lowest-bandwidth #EXT-X-STREAM-INF variant (smallest video payload, same full AAC audio)
+        var bestVariant: (bandwidth: Int, url: URL)?
+        for idx in lines.indices where lines[idx].hasPrefix("#EXT-X-STREAM-INF:") {
+            let nextIdx = idx + 1
+            guard nextIdx < lines.count, !lines[nextIdx].hasPrefix("#"),
+                  let resolved = URL(string: lines[nextIdx], relativeTo: baseURL)?.absoluteURL else {
+                continue
+            }
+            var bw = Int.max
+            if let bwRange = lines[idx].range(of: "BANDWIDTH=") {
+                let tail = lines[idx][bwRange.upperBound...]
+                let digits = tail.prefix(while: \.isNumber)
+                if let parsed = Int(digits) {
+                    bw = parsed
+                }
+            }
+            if bestVariant == nil || bw < bestVariant!.bandwidth {
+                bestVariant = (bw, resolved)
+            }
+        }
+        return bestVariant?.url
+    }
+
+    /// Parses an HLS media playlist (`.m3u8`) into optional fMP4 init segment, ordered media segment URLs, and encryption flag.
+    nonisolated public static func parseHLSMediaSegments(
+        from playlistText: String,
+        baseURL: URL
+    ) -> (initSegmentURL: URL?, segmentURLs: [URL], isEncrypted: Bool) {
+        let lines = playlistText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var initURL: URL?
+        var segments: [URL] = []
+        var isEncrypted = false
+
+        for line in lines {
+            if line.hasPrefix("#EXT-X-KEY:") {
+                if !line.uppercased().contains("METHOD=NONE") {
+                    isEncrypted = true
+                }
+                continue
+            }
+            if line.hasPrefix("#EXT-X-MAP:"), let uriRange = line.range(of: "URI=\"") {
+                let afterURI = line[uriRange.upperBound...]
+                if let endQuote = afterURI.firstIndex(of: "\"") {
+                    let rawURI = String(afterURI[..<endQuote])
+                    initURL = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL
+                }
+                continue
+            }
+            if line.hasPrefix("#") {
+                continue
+            }
+            if let segURL = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                segments.append(segURL)
+            }
+        }
+        return (initURL, segments, isEncrypted)
     }
 
     private func localFileExists(relativePath: String) -> Bool {
@@ -1087,26 +1332,145 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         async let lyricsPrefetch: Bool = LyricsService.shared.prefetchAndCacheLyrics(for: track)
         async let artworkPrefetch: Void = ArtworkCacheManager.shared.prefetchArtwork(for: PersistenceController.shared.effectiveArtworkURL(for: track))
 
-        // 2. Resolve ONLY FULL-LENGTH audio candidates (NEVER 30-second iTunes previews!)
-        let audioCandidates = await resolveFullLengthAudioCandidates(for: track)
-        guard !Task.isCancelled else { return }
-
         var savedRelativePath: String? = nil
         var savedFileSize: Int64 = 0
         var lastError: String? = nil
+        var triedCandidateURLs = Set<URL>()
+        var collectedHLSCandidates: [ResolvedAudioStreamCandidate] = []
+        var triedVideoIDs = Set<String>()
 
-        for candidate in audioCandidates {
-            guard !Task.isCancelled else { return }
-            do {
-                let (relPath, bytes) = try await downloadAndVerifyFullLengthAudio(
-                    candidate: candidate,
-                    for: track
+        func tryDownloadBatch(_ batch: [ResolvedAudioStreamCandidate]) async -> Bool {
+            for candidate in batch {
+                guard !Task.isCancelled else { return false }
+                guard !Self.isPreviewOnlyURL(candidate.url) else { continue }
+                guard !triedCandidateURLs.contains(candidate.url) else { continue }
+                triedCandidateURLs.insert(candidate.url)
+                do {
+                    let result: (relativePath: String, fileSize: Int64)
+                    if candidate.isHLSManifest {
+                        result = try await downloadHLSAndVerifyFullLengthAudio(candidate: candidate, for: track)
+                    } else {
+                        result = try await downloadAndVerifyFullLengthAudio(candidate: candidate, for: track)
+                    }
+                    savedRelativePath = result.relativePath
+                    savedFileSize = result.fileSize
+                    return true
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+            return false
+        }
+
+        func collectHLS(from streams: [ResolvedAudioStreamCandidate]) {
+            for stream in streams where stream.isHLSManifest {
+                if !collectedHLSCandidates.contains(where: { $0.url == stream.url }) {
+                    collectedHLSCandidates.append(stream)
+                }
+            }
+        }
+
+        // STAGE 1: Direct full-length providers (Audius / SoundCloud) — falls through to YouTube Music if direct stream fails!
+        if track.provider == .audius {
+            if let stream = try? await audiusProvider.resolvePlayableStreamURL(for: track) {
+                _ = await tryDownloadBatch([ResolvedAudioStreamCandidate(url: stream, mimeType: "audio/mpeg")])
+            }
+        } else if track.provider == .soundCloud, let direct = track.streamURL, track.isStreamable {
+            _ = await tryDownloadBatch([ResolvedAudioStreamCandidate(url: direct, mimeType: "audio/mpeg")])
+        }
+
+        // STAGE 2: Primary / Matched YouTube VideoIDs via Multi-Client Innertube (ANDROID_VR + IOS + ANDROID + TV_EMBEDDED in parallel!)
+        var targetVideoIDs: [String] = []
+        if savedRelativePath == nil && !Task.isCancelled {
+            if (track.provider == .youtubeMusic || track.provider == .youtube), !track.providerTrackID.isEmpty {
+                targetVideoIDs.append(track.providerTrackID)
+            } else {
+                targetVideoIDs = await findMatchingYouTubeVideoIDs(for: track, excluding: [])
+            }
+
+            updateTask(id: track.id) { $0.progress = max($0.progress, 0.08) }
+            for vid in targetVideoIDs.prefix(3) {
+                guard !Task.isCancelled else { break }
+                triedVideoIDs.insert(vid)
+                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid)
+                collectHLS(from: resolved)
+                let directStreams = resolved.filter { !$0.isHLSManifest }
+                if await tryDownloadBatch(directStreams) {
+                    break
+                }
+            }
+        }
+
+        // STAGE 3: Alternate strictly-matching YouTube Music / YouTube uploads (rescues region/age/403-restricted uploads!)
+        if savedRelativePath == nil && !Task.isCancelled {
+            updateTask(id: track.id) { $0.progress = max($0.progress, 0.11) }
+            let backupVideoIDs = await findMatchingYouTubeVideoIDs(for: track, excluding: triedVideoIDs)
+            for backupVid in backupVideoIDs.prefix(3) {
+                guard !Task.isCancelled else { break }
+                triedVideoIDs.insert(backupVid)
+                if !targetVideoIDs.contains(backupVid) {
+                    targetVideoIDs.append(backupVid)
+                }
+                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: backupVid)
+                collectHLS(from: resolved)
+                let directStreams = resolved.filter { !$0.isHLSManifest }
+                if await tryDownloadBatch(directStreams) {
+                    break
+                }
+            }
+        }
+
+        // STAGE 4: Silent muted WebKit live-browser extractor (captures PO-token-signed URLs + Safari cookies + HLS!)
+        if savedRelativePath == nil && !Task.isCancelled, let primaryVid = targetVideoIDs.first {
+            updateTask(id: track.id) { $0.progress = max($0.progress, 0.14) }
+            let extracted = await YouTubeWebKitAudioExtractor.shared.extractAudioStreams(videoID: primaryVid, timeoutSeconds: 10.0)
+            var safariHeaders: [String: String] = [
+                "User-Agent": YouTubeWebKitAudioExtractor.safariUserAgent,
+                "Referer": "https://m.youtube.com/",
+                "Origin": "https://m.youtube.com",
+                "Accept": "*/*"
+            ]
+            if let cookie = extracted.cookieHeader, !cookie.isEmpty {
+                safariHeaders["Cookie"] = cookie
+            }
+            var webKitDirect: [ResolvedAudioStreamCandidate] = []
+            for url in extracted.candidateURLs {
+                let lower = url.absoluteString.lowercased()
+                let isHLS = lower.contains("manifest.googlevideo.com") || lower.contains(".m3u8")
+                let isProg = !isHLS && (lower.contains("mime=video/mp4") || lower.contains("mime%3dvideo%2fmp4"))
+                let cand = ResolvedAudioStreamCandidate(
+                    url: url,
+                    mimeType: isHLS ? "application/vnd.apple.mpegurl" : (isProg ? "video/mp4" : "audio/mp4"),
+                    isProgressiveMP4: isProg,
+                    isHLSManifest: isHLS,
+                    headers: safariHeaders
                 )
-                savedRelativePath = relPath
-                savedFileSize = bytes
-                break
-            } catch {
-                lastError = error.localizedDescription
+                if isHLS {
+                    collectHLS(from: [cand])
+                } else {
+                    webKitDirect.append(cand)
+                }
+            }
+            _ = await tryDownloadBatch(webKitDirect)
+        }
+
+        // STAGE 5: Native Apple HLS (.m3u8) full-length audio download & M4A remux (rescues HLS-only YouTube music tracks!)
+        if savedRelativePath == nil && !Task.isCancelled && !collectedHLSCandidates.isEmpty {
+            updateTask(id: track.id) { $0.progress = max($0.progress, 0.18) }
+            _ = await tryDownloadBatch(collectedHLSCandidates)
+        }
+
+        // STAGE 6: Exact full-length Audius 320kbps MP3 fallback (NEVER 30-second previews!)
+        if savedRelativePath == nil && !Task.isCancelled && track.provider != .audius {
+            let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+            let query = "\(clean.title) \(clean.artist)"
+            if let openMatches = try? await audiusProvider.searchTracks(query: query, limit: 6),
+               let exactOpen = openMatches.first(where: {
+                   matcher.isSameSong(track, $0)
+                       && Self.isFullLengthDurationValid(actualDuration: $0.duration, expectedTrackDuration: track.duration)
+               }),
+               let audiusURL = try? await audiusProvider.resolvePlayableStreamURL(for: exactOpen) {
+                _ = await tryDownloadBatch([ResolvedAudioStreamCandidate(url: audiusURL, mimeType: "audio/mpeg")])
             }
         }
 
@@ -1139,143 +1503,81 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         }
     }
 
-    private func resolveFullLengthAudioCandidates(for track: UniversalTrack) async -> [ResolvedAudioStreamCandidate] {
-        var candidates: [ResolvedAudioStreamCandidate] = []
+    /// Searches YouTube Music (Songs + Official Audio) and YouTube Videos for strictly matching uploads (`matcher.isSameSong`),
+    /// returning ordered distinct videoIDs (Studio Audio & highest similarity score first).
+    private func findMatchingYouTubeVideoIDs(for track: UniversalTrack, excluding excluded: Set<String>) async -> [String] {
+        let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+        let primaryQuery = "\(clean.title) \(clean.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !primaryQuery.isEmpty else { return [] }
 
-        func appendUnique(_ candidate: ResolvedAudioStreamCandidate) {
-            if !candidates.contains(where: { $0.url == candidate.url }) {
-                candidates.append(candidate)
+        var matched: [UniversalTrack] = []
+        var seen = excluded
+
+        func collectMatches(_ candidates: [UniversalTrack]) {
+            for candidate in candidates {
+                let vid = candidate.providerTrackID
+                guard !vid.isEmpty, !seen.contains(vid), matcher.isSameSong(track, candidate) else { continue }
+                seen.insert(vid)
+                matched.append(candidate)
             }
         }
 
-        // A. Direct full-length providers (Audius / SoundCloud)
-        if track.provider == .audius {
-            if let stream = try? await audiusProvider.resolvePlayableStreamURL(for: track) {
-                appendUnique(ResolvedAudioStreamCandidate(url: stream, mimeType: "audio/mpeg"))
-            }
-            return candidates
+        if let songResults = try? await ytMusicProvider.searchTracks(query: primaryQuery, limit: 10) {
+            collectMatches(songResults)
         }
-        if track.provider == .soundCloud, let direct = track.streamURL, track.isStreamable {
-            appendUnique(ResolvedAudioStreamCandidate(url: direct, mimeType: "audio/mpeg"))
+        if matched.count < 2,
+           let officialAudioResults = try? await ytMusicProvider.searchTracks(query: "\(primaryQuery) official audio", limit: 8) {
+            collectMatches(officialAudioResults)
         }
-
-        // B. Build ordered YouTube videoIDs (direct videoID first, or via YouTube Music search for Apple Music / Spotify!)
-        var targetVideoIDs: [String] = []
-        if (track.provider == .youtubeMusic || track.provider == .youtube), !track.providerTrackID.isEmpty {
-            targetVideoIDs.append(track.providerTrackID)
+        if matched.isEmpty,
+           let videoResults = try? await ytVideoProvider.searchTracks(query: primaryQuery, limit: 8) {
+            collectMatches(videoResults)
         }
 
-        if targetVideoIDs.isEmpty {
-            let query = "\(track.title) \(track.artist)"
-            if let ytMatches = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
-                for match in ytMatches where !match.providerTrackID.isEmpty && matcher.isSameSong(track, match) {
-                    if !targetVideoIDs.contains(match.providerTrackID) {
-                        targetVideoIDs.append(match.providerTrackID)
-                    }
-                }
-            }
+        matched.sort { lhs, rhs in
+            let lhsStudio = lhs.audioQualityBadge == "STUDIO AUDIO" ? 1 : 0
+            let rhsStudio = rhs.audioQualityBadge == "STUDIO AUDIO" ? 1 : 0
+            if lhsStudio != rhsStudio { return lhsStudio > rhsStudio }
+            return matcher.similarityScore(track, lhs) > matcher.similarityScore(track, rhs)
         }
 
-        // C. PRIMARY ULTRA-FAST RESOLVER: YouTube Multi-Client Innertube API -> HTTP 200 full-length MP4/M4A (skips .m3u8 HLS for single-file download)
-        updateTask(id: track.id) { $0.progress = 0.08 }
-        for vid in targetVideoIDs.prefix(2) {
-            let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid)
-            for stream in resolved where !stream.isHLSManifest {
-                appendUnique(stream)
-            }
-            if candidates.contains(where: \.isProgressiveMP4) {
-                break
-            }
-        }
-
-        // If primary YouTube track ID was region/age restricted, automatically try alternate strictly matching YouTube Music audio uploads!
-        if !candidates.contains(where: \.isProgressiveMP4),
-           (track.provider == .youtubeMusic || track.provider == .youtube) {
-            let query = "\(track.title) \(track.artist)"
-            if let backups = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
-                for backup in backups where !backup.providerTrackID.isEmpty
-                    && !targetVideoIDs.contains(backup.providerTrackID)
-                    && matcher.isSameSong(track, backup) {
-                    let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: backup.providerTrackID)
-                    for stream in resolved where !stream.isHLSManifest {
-                        appendUnique(stream)
-                    }
-                    if candidates.contains(where: \.isProgressiveMP4) {
-                        break
-                    }
-                }
-            }
-        }
-
-        // D. SECONDARY FALLBACK: Silent muted WebKit extractor ONLY if Innertube yielded no progressive candidate
-        if !candidates.contains(where: \.isProgressiveMP4), let primaryVid = targetVideoIDs.first {
-            updateTask(id: track.id) { $0.progress = 0.12 }
-            let extracted = await YouTubeWebKitAudioExtractor.shared.extractAudioStreams(videoID: primaryVid, timeoutSeconds: 10.0)
-            var safariHeaders: [String: String] = [
-                "User-Agent": YouTubeWebKitAudioExtractor.safariUserAgent,
-                "Referer": "https://m.youtube.com/",
-                "Origin": "https://m.youtube.com",
-                "Accept": "*/*"
-            ]
-            if let cookie = extracted.cookieHeader, !cookie.isEmpty {
-                safariHeaders["Cookie"] = cookie
-            }
-            for url in extracted.candidateURLs {
-                let lower = url.absoluteString.lowercased()
-                let isProg = lower.contains("mime=video/mp4") || lower.contains("mime%3dvideo%2fmp4")
-                appendUnique(
-                    ResolvedAudioStreamCandidate(
-                        url: url,
-                        mimeType: isProg ? "video/mp4" : "audio/mp4",
-                        isProgressiveMP4: isProg,
-                        headers: safariHeaders
-                    )
-                )
-            }
-        }
-
-        // E. TERTIARY FALLBACK: Exact full-length Audius 320kbps MP3 (ONLY exact song match with duration >= 60s — NEVER 30s previews!)
-        if candidates.isEmpty {
-            let query = "\(track.title) \(track.artist)"
-            if let openMatches = try? await audiusProvider.searchTracks(query: query, limit: 5),
-               let exactOpen = openMatches.first(where: { matcher.isSameSong(track, $0) && $0.duration >= 60 }),
-               let audiusURL = try? await audiusProvider.resolvePlayableStreamURL(for: exactOpen) {
-                appendUnique(ResolvedAudioStreamCandidate(url: audiusURL, mimeType: "audio/mpeg"))
-            }
-        }
-
-        // NOTE: NEVER fall back to AppleMusicProvider (30-second iTunes preview)!
-        return candidates
+        return matched.map(\.providerTrackID)
     }
 
     /// Strips any video track off-main-thread into a pure compact lossless AAC `.m4a` using AVMutableComposition + Passthrough
     /// (~80ms, zero re-encoding), falling back cleanly to `AVAssetExportPresetAppleM4A` if needed.
-    nonisolated public static func extractAudioOnlyM4A(from sourceURL: URL, to destinationURL: URL) async -> Bool {
-        let asset = AVURLAsset(url: sourceURL)
+    /// Also supports remote unencrypted HLS `.m3u8` URLs when `headers` are provided.
+    nonisolated public static func extractAudioOnlyM4A(
+        from sourceURL: URL,
+        headers: [String: String] = [:],
+        to destinationURL: URL
+    ) async -> Bool {
+        let options: [String: Any]? = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: sourceURL, options: options)
         do {
-            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-            guard let sourceAudio = audioTracks.first else { return false }
-            let duration = try await asset.load(.duration)
-            guard duration.seconds.isFinite, duration.seconds > 0 else { return false }
+            if sourceURL.isFileURL {
+                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+                guard let sourceAudio = audioTracks.first else { return false }
+                let duration = try await asset.load(.duration)
+                guard duration.seconds.isFinite, duration.seconds > 0 else { return false }
 
-            let composition = AVMutableComposition()
-            guard let compAudio = composition.addMutableTrack(
-                withMediaType: .audio,
-                preferredTrackID: kCMPersistentTrackID_Invalid
-            ) else {
-                return false
-            }
-            try compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: sourceAudio, at: .zero)
-
-            try? FileManager.default.removeItem(at: destinationURL)
-            if let passthrough = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
-               passthrough.supportedFileTypes.contains(.m4a) {
-                passthrough.outputURL = destinationURL
-                passthrough.outputFileType = .m4a
-                passthrough.shouldOptimizeForNetworkUse = true
-                await passthrough.export()
-                if passthrough.status == .completed && FileManager.default.fileExists(atPath: destinationURL.path) {
-                    return true
+                let composition = AVMutableComposition()
+                if let compAudio = composition.addMutableTrack(
+                    withMediaType: .audio,
+                    preferredTrackID: kCMPersistentTrackID_Invalid
+                ) {
+                    try compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: sourceAudio, at: .zero)
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    if let passthrough = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
+                       passthrough.supportedFileTypes.contains(.m4a) {
+                        passthrough.outputURL = destinationURL
+                        passthrough.outputFileType = .m4a
+                        passthrough.shouldOptimizeForNetworkUse = true
+                        await passthrough.export()
+                        if passthrough.status == .completed && FileManager.default.fileExists(atPath: destinationURL.path) {
+                            return true
+                        }
+                    }
                 }
             }
 
@@ -1283,6 +1585,7 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
             if let transcoder = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
                 transcoder.outputURL = destinationURL
                 transcoder.outputFileType = .m4a
+                transcoder.shouldOptimizeForNetworkUse = true
                 await transcoder.export()
                 if transcoder.status == .completed && FileManager.default.fileExists(atPath: destinationURL.path) {
                     return true
@@ -1292,6 +1595,140 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         } catch {
             return false
         }
+    }
+
+    nonisolated private static func downloadHLSSegmentsToTempFile(
+        mediaPlaylistURL: URL,
+        headers: [String: String],
+        onProgress: @escaping @Sendable (Int, Int) -> Void
+    ) async throws -> URL {
+        var req = URLRequest(url: mediaPlaylistURL)
+        req.timeoutInterval = 20
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (playlistData, playlistResp) = try await URLSession.shared.data(for: req)
+        guard let http = playlistResp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let playlistText = String(data: playlistData, encoding: .utf8) else {
+            throw URLError(.badServerResponse)
+        }
+
+        let parsed = parseHLSMediaSegments(from: playlistText, baseURL: mediaPlaylistURL)
+        guard !parsed.isEncrypted, !parsed.segmentURLs.isEmpty, parsed.segmentURLs.count <= 400 else {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let ext = (parsed.initSegmentURL != nil) ? "m4a" : "ts"
+        let rawTempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hls_raw_\(UUID().uuidString).\(ext)")
+        FileManager.default.createFile(atPath: rawTempURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: rawTempURL)
+        defer { try? handle.close() }
+
+        let allURLs: [URL] = (parsed.initSegmentURL.map { [$0] } ?? []) + parsed.segmentURLs
+        let totalCount = allURLs.count
+
+        for (index, segURL) in allURLs.enumerated() {
+            try Task.checkCancellation()
+            var segReq = URLRequest(url: segURL)
+            segReq.timeoutInterval = 20
+            for (k, v) in headers { segReq.setValue(v, forHTTPHeaderField: k) }
+            let (segData, segResp) = try await URLSession.shared.data(for: segReq)
+            guard let segHTTP = segResp as? HTTPURLResponse,
+                  (200..<300).contains(segHTTP.statusCode),
+                  !segData.isEmpty else {
+                try? FileManager.default.removeItem(at: rawTempURL)
+                throw URLError(.badServerResponse)
+            }
+            try handle.write(contentsOf: segData)
+            if index % 3 == 0 || index == totalCount - 1 {
+                onProgress(index + 1, totalCount)
+            }
+        }
+        return rawTempURL
+    }
+
+    private func downloadHLSAndVerifyFullLengthAudio(
+        candidate: ResolvedAudioStreamCandidate,
+        for track: UniversalTrack
+    ) async throws -> (relativePath: String, fileSize: Int64) {
+        var req = URLRequest(url: candidate.url)
+        req.timeoutInterval = 20
+        for (k, v) in candidate.headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (manifestData, manifestResp) = try await URLSession.shared.data(for: req)
+        guard let http = manifestResp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let manifestText = String(data: manifestData, encoding: .utf8) else {
+            throw URLError(.badServerResponse)
+        }
+
+        let audioPlaylistURL = Self.parseHLSMasterAudioPlaylistURL(from: manifestText, baseURL: candidate.url) ?? candidate.url
+
+        let safeBase = Self.sanitizedFilenameBase(for: track.id)
+        let tempM4A = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(safeBase)_hls_\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tempM4A) }
+
+        updateTask(id: track.id) { $0.progress = max($0.progress, 0.25) }
+
+        // Attempt 1: Native CoreMedia HLS -> M4A export (zero manual segment overhead!)
+        var exported = await Self.extractAudioOnlyM4A(from: audioPlaylistURL, headers: candidate.headers, to: tempM4A)
+
+        // Attempt 2: Pure-Swift HLS media segment download + local remux into clean .m4a
+        if !exported {
+            let trackID = track.id
+            let rawSegFile = try await Self.downloadHLSSegmentsToTempFile(
+                mediaPlaylistURL: audioPlaylistURL,
+                headers: candidate.headers
+            ) { [weak self] done, total in
+                let ratio = 0.25 + 0.65 * (Double(done) / Double(max(total, 1)))
+                Task { @MainActor [weak self] in
+                    self?.updateTask(id: trackID) { $0.progress = max($0.progress, ratio) }
+                }
+            }
+            defer { try? FileManager.default.removeItem(at: rawSegFile) }
+            exported = await Self.extractAudioOnlyM4A(from: rawSegFile, to: tempM4A)
+        }
+
+        guard exported && fileManager.fileExists(atPath: tempM4A.path) else {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let size = (try? fileManager.attributesOfItem(atPath: tempM4A.path)[.size] as? Int64) ?? 0
+        guard size >= 50_000 else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+
+        let asset = AVURLAsset(url: tempM4A)
+        let (isPlayable, loadedDuration) = try await asset.load(.isPlayable, .duration)
+        let actualDuration = loadedDuration.seconds
+        guard isPlayable,
+              Self.isFullLengthDurationValid(actualDuration: actualDuration, expectedTrackDuration: track.duration) else {
+            throw NSError(
+                domain: "AuraMusicOffline",
+                code: 422,
+                userInfo: [NSLocalizedDescriptionKey: "Отклонён неполный файл (\(Int(actualDuration.isFinite ? actualDuration : 0)) сек) — требуется полная песня."]
+            )
+        }
+
+        let relativePath = "\(downloadsDirectoryName)/\(safeBase).m4a"
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let destinationURL = docs.appendingPathComponent(relativePath)
+        try? fileManager.removeItem(at: destinationURL)
+        try fileManager.moveItem(at: tempM4A, to: destinationURL)
+        let finalSize = (try? fileManager.attributesOfItem(atPath: destinationURL.path)[.size] as? Int64) ?? size
+        return (relativePath, finalSize)
+    }
+
+    nonisolated private static func sanitizedFilenameBase(for trackID: String) -> String {
+        let replaced = trackID
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "?", with: "_")
+            .replacingOccurrences(of: "&", with: "_")
+            .replacingOccurrences(of: "=", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        return replaced.isEmpty ? UUID().uuidString : replaced
     }
 
     private func downloadAndVerifyFullLengthAudio(
@@ -1308,17 +1745,15 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         let isVideoHint = candidate.isProgressiveMP4 || candidate.mimeType.contains("video/mp4")
         let tempExt = isMP3Hint ? "mp3" : (isVideoHint ? "mp4" : "m4a")
 
-        let safeBase = track.id
-            .replacingOccurrences(of: ":", with: "_")
-            .replacingOccurrences(of: "/", with: "_")
+        let safeBase = Self.sanitizedFilenameBase(for: track.id)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(safeBase)_\(UUID().uuidString).\(tempExt)")
 
         let trackID = track.id
         let downloaded = try await NativeAudioFileDownloader.download(request: request, to: tempURL) { [weak self] written, expected in
             let ratio: Double = expected > 0
-                ? 0.12 + 0.78 * min(1.0, Double(written) / Double(expected))
-                : min(0.86, 0.18 + Double(written) / 6_000_000.0)
+                ? 0.15 + 0.75 * min(1.0, Double(written) / Double(expected))
+                : min(0.86, 0.20 + Double(written) / 6_000_000.0)
             Task { @MainActor [weak self] in
                 self?.updateTask(id: trackID) {
                     $0.progress = max($0.progress, ratio)
@@ -1328,8 +1763,8 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         }
 
         let writtenBytes = downloaded.fileSize
-        // Reject tiny/corrupt error payloads (< 100 KB)
-        guard writtenBytes >= 100_000 else {
+        // Reject tiny/corrupt error payloads (< 50 KB)
+        guard writtenBytes >= 50_000 else {
             try? FileManager.default.removeItem(at: tempURL)
             throw URLError(.dataLengthExceedsMaximum)
         }

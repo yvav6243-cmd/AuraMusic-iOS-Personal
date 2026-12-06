@@ -78,20 +78,32 @@ public struct TrackMatchingEngine: Sendable {
             return 0.0
         }
 
-        let normTitleA = Self.normalizeTitle(lhs.title, strippingArtist: lhs.artist)
-        let normTitleB = Self.normalizeTitle(rhs.title, strippingArtist: rhs.artist)
-        let titleSim = Self.tokenSimilarity(normTitleA, normTitleB)
-        let artistSim = Self.artistSimilarity(lhs.artist, rhs.artist)
+        let pairsA = Self.extractNormalizedTitleArtistCandidates(rawTitle: lhs.title, rawArtist: lhs.artist)
+        let pairsB = Self.extractNormalizedTitleArtistCandidates(rawTitle: rhs.title, rawArtist: rhs.artist)
+        var bestCoreScore = 0.0
+        for a in pairsA {
+            for b in pairsB {
+                let titleSim = Self.titleMatchScore(a.normTitle, b.normTitle)
+                let artistSim = Self.artistSimilarity(a.artist, b.artist)
+                let combined = (titleSim * 0.62) + (artistSim * 0.30)
+                if combined > bestCoreScore {
+                    bestCoreScore = combined
+                }
+            }
+        }
 
-        var score = (titleSim * 0.62) + (artistSim * 0.30)
+        var score = bestCoreScore
 
         if lhs.duration > 0 && rhs.duration > 0 {
             let delta = abs(lhs.duration - rhs.duration)
+            let maxDelta: TimeInterval = (lhs.duration >= 90.0 && rhs.duration >= 90.0) ? 35.0 : 15.0
             if delta <= 3.0 {
                 score += 0.08
-            } else if delta <= 8.0 {
-                score += 0.04
-            } else if delta > 15.0 {
+            } else if delta <= 10.0 {
+                score += 0.05
+            } else if delta <= maxDelta {
+                score += 0.02
+            } else {
                 score -= 0.25
             }
         } else {
@@ -114,36 +126,45 @@ public struct TrackMatchingEngine: Sendable {
             return false
         }
 
-        let normTitleA = Self.normalizeTitle(lhs.title, strippingArtist: lhs.artist)
-        let normTitleB = Self.normalizeTitle(rhs.title, strippingArtist: rhs.artist)
-        guard !normTitleA.isEmpty && normTitleA == normTitleB else {
-            return false
-        }
-
-        let artistSim = Self.artistSimilarity(lhs.artist, rhs.artist)
-        guard artistSim >= 0.65 else {
-            return false
-        }
-
+        // Duration guard: allow up to 35s difference for full-length songs (>= 90s, e.g. music video intro/outro),
+        // while keeping strict 15s cap whenever either track is shorter than 90s (e.g. 65s interlude vs 210s full song)
         if lhs.duration > 0 && rhs.duration > 0 {
-            guard abs(lhs.duration - rhs.duration) <= 15.0 else {
+            let maxAllowedDelta: TimeInterval = (lhs.duration >= 90.0 && rhs.duration >= 90.0) ? 35.0 : 15.0
+            guard abs(lhs.duration - rhs.duration) <= maxAllowedDelta else {
                 return false
             }
         }
 
-        return true
+        // Evaluate both raw metadata and embedded "Artist - Title" / "Artist《Title》" YouTube channel uploads
+        let pairsA = Self.extractNormalizedTitleArtistCandidates(rawTitle: lhs.title, rawArtist: lhs.artist)
+        let pairsB = Self.extractNormalizedTitleArtistCandidates(rawTitle: rhs.title, rawArtist: rhs.artist)
+
+        for a in pairsA {
+            guard !a.normTitle.isEmpty else { continue }
+            for b in pairsB {
+                guard !b.normTitle.isEmpty else { continue }
+                guard Self.areNormalizedTitlesEquivalent(a.normTitle, b.normTitle) else {
+                    continue
+                }
+                if Self.artistSimilarity(a.artist, b.artist) >= 0.65 {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     // MARK: - String Normalization & Version Qualifier Helpers
 
     private static let versionQualifierPatterns: [(tag: String, regex: NSRegularExpression)] = {
         let defs: [(String, String)] = [
-            ("slowed", "\\b(slowed|reverb|chopped)\\b"),
-            ("sped_up", "\\b(sped\\s*up|speed\\s*up|nightcore)\\b"),
-            ("remix", "\\b(remix|rmx|vip|bootleg|mashup|rework)\\b"),
-            ("live", "\\b(live|unplugged|concert|tiny\\s*desk)\\b"),
-            ("acoustic", "\\b(acoustic|orchestral|symphonic)\\b"),
-            ("instrumental", "\\b(instrumental|karaoke|minus|минус|type\\s*beat|acapella|a\\s*cappella)\\b"),
+            ("slowed", "\\b(slowed|reverb|chopped)\\b|замедлен"),
+            ("sped_up", "\\b(sped\\s*up|speed\\s*up|nightcore)\\b|ускорен"),
+            ("remix", "\\b(remix|rmx|vip|bootleg|mashup|rework)\\b|ремикс"),
+            ("live", "\\b(live|unplugged|concert|tiny\\s*desk)\\b|лайв"),
+            ("acoustic", "\\b(acoustic|orchestral|symphonic)\\b|акустик"),
+            ("instrumental", "\\b(instrumental|karaoke|minus|минус|type\\s*beat|acapella|a\\s*cappella)\\b|инструментал"),
             ("cover", "\\b(cover|tribute|кавер)\\b"),
             ("8d", "\\b(8d|bass\\s*boosted|bassboosted)\\b"),
             ("demo", "\\b(demo|extended)\\b")
@@ -165,13 +186,65 @@ public struct TrackMatchingEngine: Sendable {
         return found
     }
 
-    public static func normalizeTitle(_ raw: String, strippingArtist artist: String? = nil) -> String {
-        var text = raw.lowercased()
-            .replacingOccurrences(of: "'", with: "")
-            .replacingOccurrences(of: "’", with: "")
-            .replacingOccurrences(of: "`", with: "")
+    /// Extracts candidate `(normalizedTitle, artist)` pairs from both raw metadata and composite YouTube upload titles
+    /// such as `"Miyagi & Эндшпиль - I Got Love (Official Video)"` (channel `"Hajime Records"`) or `"周杰伦《晴天》官方MV"` (channel `"JVR Music"`).
+    internal static func extractNormalizedTitleArtistCandidates(rawTitle: String, rawArtist: String) -> [(normTitle: String, artist: String)] {
+        var pairs: [(normTitle: String, artist: String)] = []
+        let primaryNorm = normalizeTitle(rawTitle, strippingArtist: rawArtist)
+        if !primaryNorm.isEmpty {
+            pairs.append((primaryNorm, rawArtist))
+        }
 
-        let noisePatterns = [
+        // 1. CJK guillemets / corner brackets: "周杰伦《晴天》官方MV", "YOASOBI「アイドル」Official Video"
+        let quotePairs: [(Character, Character)] = [("《", "》"), ("「", "」"), ("『", "』")]
+        for (openChar, closeChar) in quotePairs {
+            if let openIdx = rawTitle.firstIndex(of: openChar),
+               let closeIdx = rawTitle.firstIndex(of: closeChar),
+               openIdx < closeIdx {
+                let prefixArtist = String(rawTitle[..<openIdx])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—:：")))
+                let insideTitle = String(rawTitle[rawTitle.index(after: openIdx)..<closeIdx])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let normInside = normalizeTitle(insideTitle, strippingArtist: prefixArtist.isEmpty ? rawArtist : prefixArtist)
+                if !normInside.isEmpty {
+                    let effArtist = prefixArtist.isEmpty ? rawArtist : prefixArtist
+                    if !pairs.contains(where: { $0.normTitle == normInside && $0.artist == effArtist }) {
+                        pairs.append((normInside, effArtist))
+                    }
+                }
+                break
+            }
+        }
+
+        // 2. Composite "Artist - Song Title" YouTube channel uploads (strip brackets & trailing edition dashes FIRST
+        //    so "Bohemian Rhapsody - Remastered 2011" is never split, while "Artist feat. Guest - Song" keeps "Song"!)
+        let strippedBracketsAndDashes = stripBracketAndDashNoise(rawTitle)
+        for sep in [" - ", " — ", " – "] {
+            if strippedBracketsAndDashes.contains(sep) {
+                let parts = strippedBracketsAndDashes
+                    .components(separatedBy: sep)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count >= 2 {
+                    let embeddedArtist = parts[0]
+                    let embeddedTitle = parts.dropFirst().joined(separator: " - ")
+                    let normEmbeddedTitle = normalizeTitle(embeddedTitle, strippingArtist: embeddedArtist)
+                    if !embeddedArtist.isEmpty && !normEmbeddedTitle.isEmpty {
+                        if !pairs.contains(where: { $0.normTitle == normEmbeddedTitle && $0.artist == embeddedArtist }) {
+                            pairs.append((normEmbeddedTitle, embeddedArtist))
+                        }
+                    }
+                }
+                break
+            }
+        }
+
+        return pairs
+    }
+
+    private static let bracketAndDashNoiseRegexes: [NSRegularExpression] = {
+        let patterns = [
+            "\\|.*$",
             "\\(official\\s*(music\\s*)?video\\)",
             "\\[official\\s*(music\\s*)?video\\]",
             "\\(official\\s*audio\\)",
@@ -180,49 +253,116 @@ public struct TrackMatchingEngine: Sendable {
             "\\[official\\s*lyric\\s*video\\]",
             "\\(lyric\\s*video\\)",
             "\\[lyric\\s*video\\]",
+            "\\(lyrics?\\s*video\\)",
+            "\\[lyrics?\\s*video\\]",
             "\\(lyrics?\\)",
             "\\[lyrics?\\]",
             "\\(official\\s*visualizer\\)",
             "\\[official\\s*visualizer\\]",
             "\\(visualizer\\)",
             "\\[visualizer\\]",
-            "\\(remastered[^)]*\\)",
-            "\\[remastered[^\\]]*\\]",
+            "\\(music\\s*video\\)",
+            "\\[music\\s*video\\]",
+            "\\(video\\)",
+            "\\[video\\]",
+            "\\(official\\)",
+            "\\[official\\]",
+            "\\(mv\\)",
+            "\\[mv\\]",
+            "\\((?:\\d{4}\\s+)?remaster(?:ed)?[^)]*\\)",
+            "\\[(?:\\d{4}\\s+)?remaster(?:ed)?[^\\]]*\\]",
             "\\(feat\\.?[^)]*\\)",
             "\\[feat\\.?[^\\]]*\\]",
             "\\(ft\\.?[^)]*\\)",
             "\\[ft\\.?[^\\]]*\\]",
             "\\(featuring[^)]*\\)",
             "\\[featuring[^\\]]*\\]",
+            "\\(with\\s+[^)]+\\)",
+            "\\[with\\s+[^\\]]+\\]",
+            "\\(prod\\.?[^)]*\\)",
+            "\\[prod\\.?[^\\]]*\\]",
+            "\\(single\\s*version\\)",
+            "\\[single\\s*version\\]",
+            "\\(album\\s*version\\)",
+            "\\[album\\s*version\\]",
+            "\\(radio\\s*edit\\)",
+            "\\[radio\\s*edit\\]",
+            "\\(original\\s*(?:mix|version)\\)",
+            "\\[original\\s*(?:mix|version)\\]",
+            "\\(bonus\\s*track\\)",
+            "\\[bonus\\s*track\\]",
+            "\\(deluxe[^)]*\\)",
+            "\\[deluxe[^\\]]*\\]",
+            "\\(from\\s+[\"“][^\"”]+[\"”][^)]*\\)",
+            "\\(from\\s+[^)]*(?:soundtrack|film|movie|series|motion\\s+picture|netflix|disney|anime|game)[^)]*\\)",
+            "\\(original\\s+motion\\s+picture\\s+soundtrack[^)]*\\)",
             "\\(explicit\\)",
             "\\[explicit\\]",
             "\\(clean\\)",
             "\\[clean\\]",
             "\\(hd\\)",
             "\\[hd\\]",
+            "\\(hq\\)",
+            "\\[hq\\]",
             "\\(4k\\)",
             "\\[4k\\]",
+            "\\(full\\s*audio\\)",
+            "\\[full\\s*audio\\]",
             "\\(audio\\)",
-            "\\[audio\\]"
+            "\\[audio\\]",
+            "\\(официальн[^)]*\\)",
+            "\\[официальн[^\\]]*\\]",
+            "\\(премьера[^)]*\\)",
+            "\\[премьера[^\\]]*\\]",
+            "\\(клип[^)]*\\)",
+            "\\[клип[^\\]]*\\]",
+            "\\(аудио\\)",
+            "\\[аудио\\]",
+            "【[^】]*】",
+            "\\s*[-–—]\\s*(?:official\\s+(?:music\\s+)?video|official\\s+audio|official\\s+lyric\\s+video|official\\s+visualizer|lyric\\s+video|lyrics|full\\s+audio|audio|music\\s+video|video|single\\s+version|single|album\\s+version|radio\\s+edit|original\\s+mix|original\\s+version|bonus\\s+track|deluxe(?:\\s+edition)?|explicit|clean|(?:\\d{4}\\s+)?remaster(?:ed)?(?:\\s+\\d{4})?)\\s*$"
         ]
-        for pattern in noisePatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
-            }
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    }()
+
+    private static let trailingUnparenthesizedFeatRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "\\s+(?:feat\\.?|ft\\.?|featuring|prod\\.?\\s*by|prod\\.?)\\s+.*$", options: .caseInsensitive)
+    }()
+
+    private static func stripBracketAndDashNoise(_ raw: String) -> String {
+        var text = raw
+        for regex in bracketAndDashNoiseRegexes {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
         }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func normalizeTitle(_ raw: String, strippingArtist artist: String? = nil) -> String {
+        var text = stripBracketAndDashNoise(raw)
+            .lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "`", with: "")
 
         if let artist, !artist.isEmpty {
             let primaryArtist = Self.primaryArtistName(artist)
             if !primaryArtist.isEmpty {
                 for sep in [" - ", " — ", " – "] {
-                    let prefix = "\(primaryArtist)\(sep)"
-                    if text.hasPrefix(prefix) {
-                        text = String(text.dropFirst(prefix.count))
-                        break
+                    if let sepRange = text.range(of: sep) {
+                        let leftPart = cleanAlphanumeric(String(text[..<sepRange.lowerBound]))
+                        if leftPart == primaryArtist || primaryArtistName(leftPart) == primaryArtist {
+                            text = String(text[sepRange.upperBound...])
+                            break
+                        }
                     }
                 }
             }
+        }
+
+        // Strip unparenthesized trailing "feat. ..." / "ft. ..." / "prod. ..." ONLY after stripping any "Artist - " prefix!
+        if let featRegex = trailingUnparenthesizedFeatRegex {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = featRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
         }
 
         return cleanAlphanumeric(text)
@@ -238,6 +378,7 @@ public struct TrackMatchingEngine: Sendable {
         text = text.replacingOccurrences(of: "official", with: "")
         text = text.replacingOccurrences(of: "feat.", with: " ")
         text = text.replacingOccurrences(of: "ft.", with: " ")
+        text = text.replacingOccurrences(of: "featuring", with: " ")
         text = text.replacingOccurrences(of: "&", with: " ")
         return cleanAlphanumeric(text)
     }
@@ -248,6 +389,8 @@ public struct TrackMatchingEngine: Sendable {
             .replacingOccurrences(of: "’", with: "")
             .replacingOccurrences(of: "`", with: "")
             .replacingOccurrences(of: " - topic", with: "")
+            .replacingOccurrences(of: "vevo", with: "")
+            .replacingOccurrences(of: "official", with: "")
         let separators = [",", "&", " feat.", " feat ", " ft.", " ft ", " x ", " × "]
         var earliest = lower
         for sep in separators {
@@ -258,15 +401,66 @@ public struct TrackMatchingEngine: Sendable {
         return cleanAlphanumeric(earliest)
     }
 
-    public static func artistSimilarity(_ rawA: String, _ rawB: String) -> Double {
-        let normA = normalizeArtist(rawA)
-        let normB = normalizeArtist(rawB)
+    private static func containsCyrillic(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x0400...0x04FF).contains(scalar.value)
+        }
+    }
+
+    private static func transliterateCyrillicToLatin(_ text: String) -> String {
+        let map: [Character: String] = [
+            "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+            "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+            "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+            "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+            "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"
+        ]
+        var result = String()
+        result.reserveCapacity(text.count + 4)
+        for ch in text {
+            if let mapped = map[ch] {
+                result.append(mapped)
+            } else {
+                result.append(ch)
+            }
+        }
+        return result.replacingOccurrences(of: "x", with: "ks")
+    }
+
+    private static func areNormalizedTitlesEquivalent(_ normA: String, _ normB: String) -> Bool {
+        if normA == normB { return true }
+        // Cross-script Cyrillic ↔ Latin exact equality (e.g. "Группа крови" vs "Gruppa krovi")
+        let aCyr = containsCyrillic(normA)
+        let bCyr = containsCyrillic(normB)
+        if aCyr != bCyr {
+            let latA = aCyr ? transliterateCyrillicToLatin(normA) : normA.replacingOccurrences(of: "x", with: "ks")
+            let latB = bCyr ? transliterateCyrillicToLatin(normB) : normB.replacingOccurrences(of: "x", with: "ks")
+            return !latA.isEmpty && latA == latB
+        }
+        return false
+    }
+
+    private static func titleMatchScore(_ normA: String, _ normB: String) -> Double {
+        if areNormalizedTitlesEquivalent(normA, normB) { return 1.0 }
+        return tokenSimilarity(normA, normB)
+    }
+
+    private static func normalizedArtistSimilarity(_ normA: String, _ normB: String, primaryA: String, primaryB: String) -> Double {
         if normA.isEmpty || normB.isEmpty { return 0.0 }
         if normA == normB { return 1.0 }
-
-        let primaryA = primaryArtistName(rawA)
-        let primaryB = primaryArtistName(rawB)
         if !primaryA.isEmpty && primaryA == primaryB {
+            return 0.90
+        }
+
+        // Exact space-insensitive match for VEVO / CamelCase YouTube channels (e.g. "The Weeknd" <-> "TheWeekndVEVO")
+        let compactNormA = normA.replacingOccurrences(of: " ", with: "")
+        let compactNormB = normB.replacingOccurrences(of: " ", with: "")
+        if compactNormA.count >= 2 && compactNormA == compactNormB {
+            return 0.95
+        }
+        let compactPrimaryA = primaryA.replacingOccurrences(of: " ", with: "")
+        let compactPrimaryB = primaryB.replacingOccurrences(of: " ", with: "")
+        if compactPrimaryA.count >= 2 && compactPrimaryA == compactPrimaryB {
             return 0.90
         }
 
@@ -286,9 +480,42 @@ public struct TrackMatchingEngine: Sendable {
         return jaccard
     }
 
+    public static func artistSimilarity(_ rawA: String, _ rawB: String) -> Double {
+        let normA = normalizeArtist(rawA)
+        let normB = normalizeArtist(rawB)
+        let primaryA = primaryArtistName(rawA)
+        let primaryB = primaryArtistName(rawB)
+        let baseSim = normalizedArtistSimilarity(normA, normB, primaryA: primaryA, primaryB: primaryB)
+        if baseSim >= 0.65 {
+            return baseSim
+        }
+
+        // Cross-script Cyrillic ↔ Latin artist match (e.g. "Кино" ↔ "Kino", "Баста" ↔ "Basta", "Макс Корж" ↔ "Max Korzh")
+        let aCyr = containsCyrillic(normA)
+        let bCyr = containsCyrillic(normB)
+        if aCyr != bCyr {
+            let latNormA = aCyr ? transliterateCyrillicToLatin(normA) : normA.replacingOccurrences(of: "x", with: "ks")
+            let latNormB = bCyr ? transliterateCyrillicToLatin(normB) : normB.replacingOccurrences(of: "x", with: "ks")
+            let latPrimA = aCyr ? transliterateCyrillicToLatin(primaryA) : primaryA.replacingOccurrences(of: "x", with: "ks")
+            let latPrimB = bCyr ? transliterateCyrillicToLatin(primaryB) : primaryB.replacingOccurrences(of: "x", with: "ks")
+            return max(baseSim, normalizedArtistSimilarity(latNormA, latNormB, primaryA: latPrimA, primaryB: latPrimB))
+        }
+        return baseSim
+    }
+
     private static func cleanAlphanumeric(_ input: String) -> String {
+        // Preserve Cyrillic 'й' distinctly while folding Latin diacritics (Beyoncé -> beyonce, Déjà Vu -> deja vu) & Russian 'ё' -> 'е'
+        let protectedY = input
+            .lowercased()
+            .replacingOccurrences(of: "ё", with: "е")
+            .replacingOccurrences(of: "й", with: "\u{E001}")
+            .replacingOccurrences(of: "ø", with: "o")
+            .replacingOccurrences(of: "ł", with: "l")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .replacingOccurrences(of: "\u{E001}", with: "й")
+
         let allowed = CharacterSet.alphanumerics.union(.whitespaces)
-        let filtered = input.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character(" ") }
+        let filtered = protectedY.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character(" ") }
         return String(filtered)
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }

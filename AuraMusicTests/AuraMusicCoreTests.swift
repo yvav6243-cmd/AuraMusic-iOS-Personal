@@ -3497,4 +3497,250 @@ final class AuraMusicCoreTests: XCTestCase {
         )
         XCTAssertEqual(picked?.id, 502, "Exact title match must strictly beat similar substring title match")
     }
+
+    // MARK: - Full-Length Matching, Multi-Client Innertube, Preview Blocker & HLS Offline Download Tests
+
+    func testTrackMatcherMatchesRealWorldYouTubeChannelsAppleWithFeaturesDiacriticsAndCyrillicTransliterationWhileRejectingWrongSongs() {
+        let matcher = TrackMatchingEngine()
+
+        func makeTrack(
+            provider: MusicProviderType = .youtubeMusic,
+            id: String,
+            title: String,
+            artist: String,
+            duration: TimeInterval = 210
+        ) -> UniversalTrack {
+            UniversalTrack(
+                provider: provider,
+                providerTrackID: id,
+                title: title,
+                artist: artist,
+                album: "Single",
+                duration: duration,
+                isStreamable: true
+            )
+        }
+
+        // 1. Apple Music "(with Guest)" feature format MUST match YouTube Music cleanly (fixes 30s preview fallback!)
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-tl", title: "Timeless (with Playboi Carti)", artist: "The Weeknd", duration: 256),
+            makeTrack(provider: .youtubeMusic, id: "yt-tl", title: "Timeless", artist: "The Weeknd & Playboi Carti", duration: 256)
+        ))
+
+        // 2. YouTube channel/label uploads ("Artist feat. Guest - Title (Official Video)" by label channel + 22s video intro) MUST match!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-igl", title: "I Got Love (feat. Рем Дигга)", artist: "Miyagi & Эндшпиль", duration: 277),
+            makeTrack(provider: .youtube, id: "yt-igl", title: "Miyagi & Эндшпиль feat. Рем Дигга - I Got Love (Official Video)", artist: "Hajime Records", duration: 299)
+        ))
+
+        // 3. CJK guillemets on label channel MUST match clean catalog track!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-cn", title: "晴天", artist: "周杰伦", duration: 269),
+            makeTrack(provider: .youtube, id: "yt-cn", title: "周杰伦《晴天》官方MV", artist: "杰威尔音乐 JVR Music", duration: 280)
+        ))
+
+        // 4. Unparenthesized "ft." + pipe suffix + VEVO channel MUST match!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-sb2", title: "Starboy", artist: "The Weeknd", duration: 230),
+            makeTrack(provider: .youtube, id: "yt-sb2", title: "Starboy ft. Daft Punk | Official Audio", artist: "TheWeekndVEVO", duration: 232)
+        ))
+
+        // 5. Trailing Apple Music "- Remastered 2011" dash edition MUST match cleanly!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-br", title: "Bohemian Rhapsody - Remastered 2011", artist: "Queen", duration: 354),
+            makeTrack(provider: .youtubeMusic, id: "yt-br", title: "Bohemian Rhapsody", artist: "Queen", duration: 355)
+        ))
+
+        // 6. Latin diacritics ("Beyoncé" / "Déjà Vu") and Russian "ё" <-> "е" MUST match!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-dv", title: "Déjà Vu", artist: "Beyoncé", duration: 240),
+            makeTrack(provider: .youtubeMusic, id: "yt-dv", title: "Deja Vu", artist: "Beyonce", duration: 241)
+        ))
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-yo", title: "Всё будет хорошо", artist: "Ёлка", duration: 205),
+            makeTrack(provider: .youtubeMusic, id: "yt-yo", title: "Все будет хорошо", artist: "Елка", duration: 206)
+        ))
+
+        // 7. Cross-script Cyrillic <-> Latin artist ("Кино" <-> "Kino") + unknown chart duration (0) MUST match!
+        XCTAssertTrue(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-kn", title: "Группа крови", artist: "Кино", duration: 0),
+            makeTrack(provider: .youtubeMusic, id: "yt-kn", title: "Группа крови", artist: "Kino", duration: 285)
+        ))
+
+        // 8. Unparenthesized "with" in real song titles MUST NOT be stripped ("Dance With Me" != "Dance")!
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-dwm", title: "Dance With Me", artist: "Artist Z", duration: 200),
+            makeTrack(provider: .youtubeMusic, id: "yt-d", title: "Dance", artist: "Artist Z", duration: 200)
+        ))
+
+        // 9. Distinct similar songs, version qualifiers, and short-vs-long clips MUST STILL stay strictly rejected!
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-l1", title: "Love", artist: "Artist A", duration: 200),
+            makeTrack(provider: .youtubeMusic, id: "yt-l2", title: "Love Is Gone", artist: "Artist A", duration: 200)
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-bl", title: "Blinding Lights", artist: "The Weeknd", duration: 200),
+            makeTrack(provider: .youtubeMusic, id: "yt-bls", title: "Blinding Lights (Slowed + Reverb)", artist: "The Weeknd", duration: 220)
+        ))
+        XCTAssertFalse(matcher.isSameSong(
+            makeTrack(provider: .appleMusic, id: "am-s1", title: "Sunrise", artist: "Artist X", duration: 65),
+            makeTrack(provider: .youtubeMusic, id: "yt-s2", title: "Sunrise", artist: "Artist X", duration: 210)
+        ))
+    }
+
+    func testInnertubeMultiClientHeadersAndBatchMergerPreserveAllClientsWithoutEarlyExit() {
+        // 1. Verify official Innertube client headers are attached for every client profile
+        let vrHeaders = YouTubeInnertubeAudioResolver.innertubeClientHeaders(for: "ANDROID_VR")
+        XCTAssertEqual(vrHeaders["X-YouTube-Client-Name"], "28")
+        XCTAssertEqual(vrHeaders["X-YouTube-Client-Version"], YouTubeInnertubeAudioResolver.androidVRClientVersion)
+        XCTAssertEqual(vrHeaders["User-Agent"], YouTubeInnertubeAudioResolver.androidVRUserAgent)
+
+        let iosHeaders = YouTubeInnertubeAudioResolver.innertubeClientHeaders(for: "IOS")
+        XCTAssertEqual(iosHeaders["X-YouTube-Client-Name"], "5")
+        XCTAssertEqual(iosHeaders["X-YouTube-Client-Version"], YouTubeInnertubeAudioResolver.iosClientVersion)
+
+        let androidHeaders = YouTubeInnertubeAudioResolver.innertubeClientHeaders(for: "ANDROID")
+        XCTAssertEqual(androidHeaders["X-YouTube-Client-Name"], "3")
+        XCTAssertEqual(androidHeaders["X-YouTube-Client-Version"], YouTubeInnertubeAudioResolver.androidClientVersion)
+
+        let tvHeaders = YouTubeInnertubeAudioResolver.innertubeClientHeaders(for: "TVHTML5_SIMPLY_EMBEDDED_PLAYER")
+        XCTAssertEqual(tvHeaders["X-YouTube-Client-Name"], "85")
+        XCTAssertEqual(tvHeaders["Origin"], "https://www.youtube.com")
+
+        // 2. Verify batch merger keeps ALL clients' candidates (never early-exiting on a single adaptive/403 client)
+        let adaptive140 = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr1---vr.googlevideo.com/videoplayback?itag=140")!,
+            itag: 140,
+            mimeType: "audio/mp4",
+            isProgressiveMP4: false,
+            isHLSManifest: false
+        )
+        let iosHLS = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/test/index.m3u8")!,
+            itag: 0,
+            mimeType: "application/vnd.apple.mpegurl",
+            isProgressiveMP4: false,
+            isHLSManifest: true
+        )
+        let androidProg18 = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr2---and.googlevideo.com/videoplayback?itag=18")!,
+            itag: 18,
+            mimeType: "video/mp4",
+            isProgressiveMP4: true,
+            isHLSManifest: false
+        )
+        let tvProg22 = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr3---tv.googlevideo.com/videoplayback?itag=22")!,
+            itag: 22,
+            mimeType: "video/mp4",
+            isProgressiveMP4: true,
+            isHLSManifest: false
+        )
+
+        let merged = YouTubeInnertubeAudioResolver.mergeClientCandidateBatches([
+            [adaptive140],
+            [iosHLS, adaptive140], // duplicate URL must be deduplicated cleanly
+            [androidProg18],
+            [tvProg22]
+        ])
+
+        XCTAssertEqual(merged.count, 4, "Must keep deduplicated candidates across ALL clients for resilient fallback")
+        XCTAssertEqual(merged[0].itag, 18, "Download order puts compact progressive itag=18 first")
+        XCTAssertEqual(merged[1].itag, 22, "Other progressive MP4 comes second")
+        XCTAssertEqual(merged[2].itag, 140, "Adaptive pure audio/mp4 comes third")
+        XCTAssertTrue(merged[3].isHLSManifest, "Native Apple HLS manifest preserved as final fallback tier")
+    }
+
+    func testPreviewOnlyURLBlockerAndHLSMasterMediaPlaylistParsers() throws {
+        // 1. 30-second preview hosts MUST ALWAYS be rejected by OfflineDownloadManager
+        XCTAssertTrue(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview126/v4/test.m4a")!))
+        XCTAssertTrue(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://p.scdn.co/mp3-preview/abc123def456")!))
+        XCTAssertTrue(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://is1-ssl.mzstatic.com/audio/mzaf_123.plus.aac.p.m4a")!))
+
+        // Full-length hosts MUST pass cleanly
+        XCTAssertFalse(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&mime=audio/mp4")!))
+        XCTAssertFalse(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8")!))
+        XCTAssertFalse(OfflineDownloadManager.isPreviewOnlyURL(URL(string: "https://discoveryprovider.audius.co/v1/tracks/12345/stream")!))
+
+        // 2. HLS master playlist parser MUST extract DEFAULT=YES pure-audio rendition URL
+        let baseURL = URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc/index.m3u8")!
+        let masterWithAudio = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Original",DEFAULT=NO,URI="https://manifest.googlevideo.com/audio_alt.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Original HQ",DEFAULT=YES,URI="audio_default_hq.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="aud"
+        video_720p.m3u8
+        """
+        let resolvedAudio = try XCTUnwrap(
+            OfflineDownloadManager.parseHLSMasterAudioPlaylistURL(from: masterWithAudio, baseURL: baseURL)
+        )
+        XCTAssertEqual(
+            resolvedAudio.absoluteString,
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc/audio_default_hq.m3u8"
+        )
+
+        // 3. HLS master without separate AUDIO rendition MUST pick lowest-bandwidth muxed variant
+        let masterMuxed = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+        high.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=350000,RESOLUTION=480x270
+        low.m3u8
+        """
+        let resolvedMuxed = try XCTUnwrap(
+            OfflineDownloadManager.parseHLSMasterAudioPlaylistURL(from: masterMuxed, baseURL: baseURL)
+        )
+        XCTAssertTrue(resolvedMuxed.absoluteString.hasSuffix("/low.m3u8"))
+
+        // 4. HLS media playlist parser extracts fMP4 init segment + segments and detects encryption accurately
+        let mediaFMP4 = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=NONE
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:5.0,
+        seg001.m4s
+        #EXTINF:5.0,
+        seg002.m4s
+        #EXT-X-ENDLIST
+        """
+        let parsedFMP4 = OfflineDownloadManager.parseHLSMediaSegments(from: mediaFMP4, baseURL: baseURL)
+        XCTAssertFalse(parsedFMP4.isEncrypted)
+        XCTAssertEqual(parsedFMP4.initSegmentURL?.lastPathComponent, "init.mp4")
+        XCTAssertEqual(parsedFMP4.segmentURLs.count, 2)
+        XCTAssertEqual(parsedFMP4.segmentURLs[0].lastPathComponent, "seg001.m4s")
+
+        let encryptedPlaylist = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="https://example.com/key"
+        #EXTINF:5.0,
+        seg001.ts
+        """
+        let parsedEncrypted = OfflineDownloadManager.parseHLSMediaSegments(from: encryptedPlaylist, baseURL: baseURL)
+        XCTAssertTrue(parsedEncrypted.isEncrypted)
+    }
+
+    @MainActor
+    func testFormattedDurationNeverShowsFakeLiveOnUnknownNonRadioSongs() {
+        let unknownSong = UniversalTrack(
+            provider: .appleMusic,
+            providerTrackID: "am-unk",
+            title: "Chart Hit",
+            artist: "Artist",
+            album: "Album",
+            duration: 0
+        )
+        XCTAssertEqual(unknownSong.formattedDuration, "", "Unknown non-radio song duration must never display 'LIVE'")
+        XCTAssertEqual(PersistenceController.shared.effectiveFormattedDuration(for: unknownSong), "")
+
+        let radioStation = UniversalTrack(
+            provider: .radio,
+            providerTrackID: "rad-1",
+            title: "Aura 1",
+            artist: "Live Radio",
+            album: "Radio",
+            duration: 0
+        )
+        XCTAssertEqual(radioStation.formattedDuration, "LIVE", "Live radio stations MUST still display 'LIVE'")
+        XCTAssertEqual(PersistenceController.shared.effectiveFormattedDuration(for: radioStation), "LIVE")
+    }
 }

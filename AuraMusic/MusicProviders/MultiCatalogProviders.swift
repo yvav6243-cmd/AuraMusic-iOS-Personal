@@ -227,7 +227,7 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
                 ? "youtubemusic://watch?v=\(videoID)"
                 : "https://www.youtube.com/watch?v=\(videoID)"
             let thumb = item.snippet.thumbnails.high?.url ?? item.snippet.thumbnails.medium?.url
-            let exactDuration = durationsByID[videoID] ?? 210
+            let exactDuration = durationsByID[videoID] ?? 0
 
             return UniversalTrack(
                 provider: providerType,
@@ -336,6 +336,16 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
 
                     let subtitle = flexColumns.count > 1 ? Self.extractFlexColumnText(flexColumns[1]) : ""
                     let meta = Self.parseYouTubeMusicSubtitle(subtitle)
+                    var resolvedDuration = meta.duration
+                    if resolvedDuration <= 0, let fixedColumns = renderer["fixedColumns"] as? [[String: Any]] {
+                        for fixedCol in fixedColumns {
+                            let fixedText = Self.extractFixedColumnText(fixedCol).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let parsedDur = Self.parseColonDuration(fixedText) {
+                                resolvedDuration = parsedDur
+                                break
+                            }
+                        }
+                    }
 
                     // Upgrade square Google thumbnail URL to 600x600 high resolution
                     var thumbURL: URL? = URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
@@ -361,7 +371,7 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
                             artist: meta.artist.isEmpty ? "YouTube Music" : meta.artist,
                             album: meta.album.isEmpty ? (videosOnly ? "YouTube Video" : "YouTube Music") : meta.album,
                             artworkURL: thumbURL,
-                            duration: meta.duration > 0 ? meta.duration : 210,
+                            duration: resolvedDuration,
                             externalDeepLink: URL(string: deepLinkScheme),
                             isStreamable: true,
                             isDownloadPermitted: true,
@@ -406,6 +416,15 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
         return runs.compactMap { $0["text"] as? String }.joined()
     }
 
+    private static func extractFixedColumnText(_ col: [String: Any]) -> String {
+        guard let renderer = col["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any],
+              let textObj = renderer["text"] as? [String: Any],
+              let runs = textObj["runs"] as? [[String: Any]] else {
+            return ""
+        }
+        return runs.compactMap { $0["text"] as? String }.joined()
+    }
+
     private static func parseYouTubeMusicSubtitle(_ subtitle: String) -> (artist: String, album: String, duration: TimeInterval) {
         let parts = subtitle
             .components(separatedBy: " • ")
@@ -413,7 +432,7 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        var duration: TimeInterval = 210
+        var duration: TimeInterval = 0
         var metadataParts: [String] = []
 
         for part in parts {
@@ -423,7 +442,9 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
             }
             let lower = part.lowercased()
             if lower == "song" || lower == "video" || lower == "single" || lower == "episode" ||
-                lower.contains(" views") || lower.contains(" plays") {
+                lower == "explicit" || lower == "e" ||
+                lower.contains(" views") || lower.contains(" plays") ||
+                lower.contains(" просмотр") || lower.contains(" прослуш") {
                 continue
             }
             metadataParts.append(part)
@@ -476,13 +497,13 @@ public final class YouTubeMusicProvider: MusicProviderProtocol, @unchecked Senda
         let pattern = "PT(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?"
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: iso, range: NSRange(iso.startIndex..<iso.endIndex, in: iso)) else {
-            return 210
+            return 0
         }
         var total: TimeInterval = 0
         if let r = Range(match.range(at: 1), in: iso), let h = Double(iso[r]) { total += h * 3600 }
         if let r = Range(match.range(at: 2), in: iso), let m = Double(iso[r]) { total += m * 60 }
         if let r = Range(match.range(at: 3), in: iso), let s = Double(iso[r]) { total += s }
-        return total > 0 ? total : 210
+        return total
     }
 
     private static func cleanStudioTrackTitle(_ raw: String) -> String {

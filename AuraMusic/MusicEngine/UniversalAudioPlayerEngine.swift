@@ -232,6 +232,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     private let appleProvider = AppleMusicProvider()
     private let audiusProvider = AudiusProvider()
     private let ytMusicProvider = YouTubeMusicProvider(providerType: .youtubeMusic)
+    private let ytVideoProvider = YouTubeMusicProvider(providerType: .youtube)
     private let soundCloudProvider = SoundCloudProvider()
     private let matcher = TrackMatchingEngine()
 
@@ -358,6 +359,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
 
         nativeHandoffTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            guard !OfflineDownloadManager.isPreviewOnlyURL(streamURL) else { return }
             let headers: [String: String] = [
                 "User-Agent": Self.safariMobileUserAgent,
                 "Referer": "https://m.youtube.com/",
@@ -369,7 +371,10 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                 guard !Task.isCancelled,
                       isPlayable,
                       loadedDuration.seconds.isFinite,
-                      loadedDuration.seconds > 20,
+                      OfflineDownloadManager.isFullLengthDurationValid(
+                          actualDuration: loadedDuration.seconds,
+                          expectedTrackDuration: track.duration
+                      ),
                       self.playbackGeneration == generation,
                       self.activeYouTubeVideoID == videoID,
                       self.isPlaying,
@@ -873,8 +878,9 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
 
         // Pre-fetch strictly matching backup audio videoIDs so an age/region-restricted clip never switches to a different song
         Task {
-            let query = "\(track.title) \(track.artist) audio"
-            if let candidates = try? await ytMusicProvider.searchTracks(query: query, limit: 5) {
+            let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+            let query = "\(clean.title) \(clean.artist) official audio"
+            if let candidates = try? await ytMusicProvider.searchTracks(query: query, limit: 8) {
                 let backups = candidates
                     .filter { $0.providerTrackID != videoID && self.matcher.isSameSong(track, $0) }
                     .map(\.providerTrackID)
@@ -1361,22 +1367,15 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                 }
             }
 
-            // Since Apple Music API is not configured, route through the user's active configured API (e.g. YouTube Music)
+            // Route through full-length YouTube Music / YouTube / SoundCloud / Audius catalog (NEVER play a 30-second iTunes preview!)
             if await tryUpgradeToFullLengthStream(for: track, generation: generation) {
                 return
             }
             guard generation == playbackGeneration, !isUserPaused else { return }
-
-            if let previewURL = try? await appleProvider.resolvePlayableStreamURL(for: track) {
-                guard generation == playbackGeneration, !isUserPaused else { return }
-                startAVPlayer(
-                    with: previewURL,
-                    for: track,
-                    banner: nil
-                )
-            } else {
-                await attemptCrossProviderFallback(for: track, generation: generation)
-            }
+            setBackgroundKeepAliveActive(false)
+            isBuffering = false
+            isPlaying = false
+            playbackStatusBanner = "Полная версия трека временно недоступна."
 
         case .youtubeMusic, .youtube:
             // Try 100% AD-FREE direct native AVPlayer playback via Multi-Client Innertube FIRST (0 ads, pure Dynamic Island Music!)
@@ -1388,8 +1387,9 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             }
             guard generation == playbackGeneration, !isUserPaused else { return }
             // Try one alternate YouTube Music audio upload (strictly matching same song!) before falling back to WKWebView
-            let altQuery = "\(track.title) \(track.artist) official audio"
-            if let altCandidates = try? await ytMusicProvider.searchTracks(query: altQuery, limit: 5),
+            let cleanYT = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+            let altQuery = "\(cleanYT.title) \(cleanYT.artist) official audio"
+            if let altCandidates = try? await ytMusicProvider.searchTracks(query: altQuery, limit: 8),
                let alternate = altCandidates.first(where: {
                    !$0.providerTrackID.isEmpty
                        && $0.providerTrackID != track.providerTrackID
@@ -1410,7 +1410,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             }
 
         case .soundCloud:
-            if let streamURL = track.streamURL, track.isStreamable {
+            if let streamURL = track.streamURL, track.isStreamable, !OfflineDownloadManager.isPreviewOnlyURL(streamURL) {
                 startAVPlayer(with: streamURL, for: track, banner: nil)
             } else {
                 await attemptCrossProviderFallback(for: track, generation: generation)
@@ -1421,38 +1421,48 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                 return
             }
             guard generation == playbackGeneration, !isUserPaused else { return }
-            if let preview = track.previewURL {
-                startAVPlayer(with: preview, for: track, banner: nil)
-            } else {
-                await attemptCrossProviderFallback(for: track, generation: generation)
-            }
+            setBackgroundKeepAliveActive(false)
+            isBuffering = false
+            isPlaying = false
+            playbackStatusBanner = "Полная версия трека временно недоступна."
         }
     }
 
-    /// Checks native AVPlayer full-stream providers (SoundCloud, Audius) for an exact match
-    private func tryUpgradeToNativeAVStream(for track: UniversalTrack, generation: Int) async -> Bool {
-        let query = "\(track.title) \(track.artist)"
+    /// Checks native AVPlayer full-stream providers (SoundCloud, Audius) for an exact full-length match
+    private func tryUpgradeToNativeAVStream(for track: UniversalTrack, generation: Int, isFallbackRetry: Bool = false) async -> Bool {
+        let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+        let query = "\(clean.title) \(clean.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return false }
 
         if soundCloudProvider.isConfigured,
-           let scCandidates = try? await soundCloudProvider.searchTracks(query: query, limit: 5),
-           let bestSC = scCandidates.first(where: { $0.streamURL != nil && $0.isStreamable && matcher.isSameSong(track, $0) }),
+           let scCandidates = try? await soundCloudProvider.searchTracks(query: query, limit: 8),
+           let bestSC = scCandidates.first(where: {
+               guard let url = $0.streamURL, !OfflineDownloadManager.isPreviewOnlyURL(url) else { return false }
+               return $0.isStreamable
+                   && matcher.isSameSong(track, $0)
+                   && OfflineDownloadManager.isFullLengthDurationValid(actualDuration: $0.duration, expectedTrackDuration: track.duration)
+           }),
            let streamURL = bestSC.streamURL {
             guard generation == playbackGeneration, !isUserPaused else { return true }
             if bestSC.duration > 35 {
                 self.duration = bestSC.duration
             }
-            startAVPlayer(with: streamURL, for: track, banner: nil)
+            startAVPlayer(with: streamURL, for: track, banner: nil, isFallbackRetry: isFallbackRetry)
             return true
         }
 
-        if let openCandidates = try? await audiusProvider.searchTracks(query: query, limit: 5),
-           let matchedOpen = openCandidates.first(where: { matcher.isSameSong(track, $0) }),
-           let fullStreamURL = try? await audiusProvider.resolvePlayableStreamURL(for: matchedOpen) {
+        if let openCandidates = try? await audiusProvider.searchTracks(query: query, limit: 8),
+           let matchedOpen = openCandidates.first(where: {
+               matcher.isSameSong(track, $0)
+                   && OfflineDownloadManager.isFullLengthDurationValid(actualDuration: $0.duration, expectedTrackDuration: track.duration)
+           }),
+           let fullStreamURL = try? await audiusProvider.resolvePlayableStreamURL(for: matchedOpen),
+           !OfflineDownloadManager.isPreviewOnlyURL(fullStreamURL) {
             guard generation == playbackGeneration, !isUserPaused else { return true }
             if matchedOpen.duration > 35 {
                 self.duration = matchedOpen.duration
             }
-            startAVPlayer(with: fullStreamURL, for: track, banner: nil)
+            startAVPlayer(with: fullStreamURL, for: track, banner: nil, isFallbackRetry: isFallbackRetry)
             return true
         }
 
@@ -1472,6 +1482,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
 
         let ordered = YouTubeInnertubeAudioResolver.orderedStreamingCandidates(from: rawCandidates)
         for stream in ordered {
+            guard !OfflineDownloadManager.isPreviewOnlyURL(stream.url) else { continue }
             let asset = AVURLAsset(url: stream.url, options: ["AVURLAssetHTTPHeaderFieldsKey": stream.headers])
             if let (isPlayable, loadedDuration) = try? await asset.load(.isPlayable, .duration),
                generation == playbackGeneration,
@@ -1501,28 +1512,72 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         return false
     }
 
-    private func tryUpgradeToFullLengthStream(for track: UniversalTrack, generation: Int) async -> Bool {
-        let query = "\(track.title) \(track.artist)"
+    private func tryUpgradeToFullLengthStream(for track: UniversalTrack, generation: Int, isFallbackRetry: Bool = false) async -> Bool {
+        let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+        let primaryQuery = "\(clean.title) \(clean.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. If YouTube Music API is configured, resolve full studio track (strictly matching same song + ad-free native AVPlayer first!)
-        if ProviderCredentialsStore.shared.hasConfiguredAPI(for: .youtubeMusic),
-           let ytCandidates = try? await ytMusicProvider.searchTracks(query: query, limit: 5),
-           let bestYT = ytCandidates.first(where: { matcher.isSameSong(track, $0) }) {
-            guard generation == playbackGeneration, !isUserPaused else { return true }
-            if bestYT.duration > 35 {
-                self.duration = bestYT.duration
+        // 1. Always search YouTube Music's keyless InnerTube catalog (Songs -> Official Audio -> YouTube Videos)
+        //    with strict `matcher.isSameSong` verification so Apple Music / Spotify songs play 100% FULL LENGTH (never 30s!)
+        if !primaryQuery.isEmpty {
+            var matchedYT: [UniversalTrack] = []
+            var seenIDs = Set<String>()
+
+            func collectYT(_ items: [UniversalTrack]) {
+                for item in items {
+                    guard !item.providerTrackID.isEmpty,
+                          !seenIDs.contains(item.providerTrackID),
+                          matcher.isSameSong(track, item) else {
+                        continue
+                    }
+                    seenIDs.insert(item.providerTrackID)
+                    matchedYT.append(item)
+                }
             }
-            self.isYouTubeVideoVisible = false
-            if await tryStartDirectAdFreeYouTubeAVStream(videoID: bestYT.providerTrackID, for: track, generation: generation) {
+
+            if let ytSongs = try? await ytMusicProvider.searchTracks(query: primaryQuery, limit: 10) {
+                collectYT(ytSongs)
+            }
+            if matchedYT.isEmpty,
+               let ytOfficial = try? await ytMusicProvider.searchTracks(query: "\(primaryQuery) official audio", limit: 8) {
+                collectYT(ytOfficial)
+            }
+            if matchedYT.isEmpty,
+               let ytVideos = try? await ytVideoProvider.searchTracks(query: primaryQuery, limit: 8) {
+                collectYT(ytVideos)
+            }
+
+            guard generation == playbackGeneration, !isUserPaused else { return true }
+
+            if !matchedYT.isEmpty {
+                matchedYT.sort { lhs, rhs in
+                    let lhsStudio = lhs.audioQualityBadge == "STUDIO AUDIO" ? 1 : 0
+                    let rhsStudio = rhs.audioQualityBadge == "STUDIO AUDIO" ? 1 : 0
+                    if lhsStudio != rhsStudio { return lhsStudio > rhsStudio }
+                    return matcher.similarityScore(track, lhs) > matcher.similarityScore(track, rhs)
+                }
+
+                self.isYouTubeVideoVisible = false
+                for candidate in matchedYT.prefix(2) {
+                    guard generation == playbackGeneration, !isUserPaused else { return true }
+                    if candidate.duration > 35 && self.duration < candidate.duration {
+                        self.duration = candidate.duration
+                    }
+                    if await tryStartDirectAdFreeYouTubeAVStream(videoID: candidate.providerTrackID, for: track, generation: generation) {
+                        return true
+                    }
+                }
+                guard generation == playbackGeneration, !isUserPaused else { return true }
+                let bestYT = matchedYT[0]
+                if bestYT.duration > 35 && self.duration < bestYT.duration {
+                    self.duration = bestYT.duration
+                }
+                startFullLengthYouTubeMusicPlayback(videoID: bestYT.providerTrackID, for: track)
                 return true
             }
-            guard generation == playbackGeneration, !isUserPaused else { return true }
-            startFullLengthYouTubeMusicPlayback(videoID: bestYT.providerTrackID, for: track)
-            return true
         }
 
-        // 2. Otherwise check other configured native AVPlayer full-stream providers
-        if await tryUpgradeToNativeAVStream(for: track, generation: generation) {
+        // 2. Otherwise check native AVPlayer full-stream providers (SoundCloud, Audius)
+        if await tryUpgradeToNativeAVStream(for: track, generation: generation, isFallbackRetry: isFallbackRetry) {
             return true
         }
         return false
@@ -1539,7 +1594,8 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             }
             return
         }
-        let query = "\(track.title) \(track.artist)"
+        let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
+        let query = "\(clean.title) \(clean.artist)"
         guard let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 5),
               let firstMatch = appleMatches.first(where: { $0.artworkURL != nil && matcher.isSameSong(track, $0) }),
               let squareArtwork = firstMatch.artworkURL,
@@ -1555,28 +1611,16 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         refreshNowPlayingMetadata()
     }
 
-    private func attemptCrossProviderFallback(for track: UniversalTrack, generation: Int) async {
-        if await tryUpgradeToFullLengthStream(for: track, generation: generation) {
+    private func attemptCrossProviderFallback(for track: UniversalTrack, generation: Int, isFallbackRetry: Bool = false) async {
+        if await tryUpgradeToFullLengthStream(for: track, generation: generation, isFallbackRetry: isFallbackRetry) {
             return
         }
         guard generation == playbackGeneration, !isUserPaused else { return }
-        let query = "\(track.title) \(track.artist)"
-        if let appleMatches = try? await appleProvider.searchTracks(query: query, limit: 5),
-           let first = appleMatches.first(where: { $0.previewURL != nil && matcher.isSameSong(track, $0) }),
-           let preview = first.previewURL {
-            guard generation == playbackGeneration, !isUserPaused else { return }
-            startAVPlayer(
-                with: preview,
-                for: track,
-                banner: nil
-            )
-            return
-        }
-        guard generation == playbackGeneration, !isUserPaused else { return }
+        // NEVER silently downgrade playback to a 30-second iTunes preview!
         setBackgroundKeepAliveActive(false)
         isBuffering = false
         isPlaying = false
-        playbackStatusBanner = "Direct stream restricted by \(track.provider.displayName)."
+        playbackStatusBanner = "Полная версия трека временно недоступна."
     }
 
     private func startAVPlayer(
@@ -1652,16 +1696,14 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                     self.reassertNowPlayingOwnershipAfterDelay()
                 case .failed:
                     if let ytVid = youtubeFallbackVideoID, !ytVid.isEmpty, !self.isUserPaused {
-                        // Seamlessly fall back to WebKit if direct Innertube stream expired/failed
+                        // Seamlessly fall back to full-length WebKit YouTube if direct Innertube stream expired/failed
                         self.startFullLengthYouTubeMusicPlayback(videoID: ytVid, for: track)
                         return
                     }
-                    if !isFallbackRetry {
-                        if let appleFallback = try? await self.appleProvider.resolvePlayableStreamURL(for: track),
-                           appleFallback != url {
-                            self.startAVPlayer(with: appleFallback, for: track, banner: nil, isFallbackRetry: true)
-                            return
-                        }
+                    if !isFallbackRetry && !self.isUserPaused {
+                        // Retry via full-length cross-provider resolution (NEVER downgrade to a 30-second Apple preview!)
+                        await self.attemptCrossProviderFallback(for: track, generation: targetGen, isFallbackRetry: true)
+                        return
                     }
                     self.isBuffering = false
                     self.isPlaying = false
