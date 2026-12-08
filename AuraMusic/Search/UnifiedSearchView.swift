@@ -21,6 +21,7 @@ public final class UnifiedSearchViewModel: ObservableObject {
     @Published public private(set) var artistResults: [UniversalArtist] = []
     @Published public private(set) var lyricMatchResults: [LRCLIBEntryDTO] = []
     @Published public private(set) var isSearching: Bool = false
+    @Published public private(set) var hasSubmittedSearch: Bool = false
 
     private let appleProvider = AppleMusicProvider()
     private let audiusProvider = AudiusProvider()
@@ -40,6 +41,7 @@ public final class UnifiedSearchViewModel: ObservableObject {
         artistResults = []
         lyricMatchResults = []
         isSearching = false
+        hasSubmittedSearch = false
     }
 
     public func submitManualSearch() {
@@ -59,6 +61,7 @@ public final class UnifiedSearchViewModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         isSearching = true
+        hasSubmittedSearch = true
         PersistenceController.shared.addSearchQuery(trimmed)
 
         // 1. Direct YouTube / YouTube Music URL Paste Resolution
@@ -179,12 +182,43 @@ public struct UnifiedSearchView: View {
         }
     }
 
+    public static func shouldShowResultsContainer(
+        hasSubmittedSearch: Bool,
+        isSearching: Bool,
+        hasTracks: Bool,
+        hasAlbums: Bool,
+        hasArtists: Bool,
+        hasLyrics: Bool
+    ) -> Bool {
+        hasSubmittedSearch || isSearching || hasTracks || hasAlbums || hasArtists || hasLyrics
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private var hasAnyVisibleResultsForCurrentScope: Bool {
+        switch viewModel.selectedScope {
+        case .all:
+            return !filteredGroups.isEmpty || !viewModel.artistResults.isEmpty || !viewModel.albumResults.isEmpty || !viewModel.lyricMatchResults.isEmpty
+        case .songs:
+            return !filteredGroups.isEmpty
+        case .artists:
+            return !viewModel.artistResults.isEmpty
+        case .albums:
+            return !viewModel.albumResults.isEmpty
+        case .lyrics:
+            return !viewModel.lyricMatchResults.isEmpty
+        }
+    }
+
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button {
+                            dismissKeyboard()
                             viewModel.submitManualSearch()
                         } label: {
                             HStack(spacing: 8) {
@@ -210,15 +244,23 @@ public struct UnifiedSearchView: View {
                         .padding(.horizontal, AuraTheme.horizontalMargin)
                     }
 
-                    if viewModel.groupedTrackResults.isEmpty && viewModel.albumResults.isEmpty && viewModel.artistResults.isEmpty && !viewModel.isSearching {
-                        emptyQueryDiscoveryContent
-                    } else {
+                    if Self.shouldShowResultsContainer(
+                        hasSubmittedSearch: viewModel.hasSubmittedSearch,
+                        isSearching: viewModel.isSearching,
+                        hasTracks: !viewModel.groupedTrackResults.isEmpty,
+                        hasAlbums: !viewModel.albumResults.isEmpty,
+                        hasArtists: !viewModel.artistResults.isEmpty,
+                        hasLyrics: !viewModel.lyricMatchResults.isEmpty
+                    ) {
                         activeSearchResultsContent
+                    } else {
+                        emptyQueryDiscoveryContent
                     }
                     Spacer().frame(height: 95)
                 }
                 .padding(.top, 8)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Search")
             .searchable(
                 text: $viewModel.query,
@@ -231,6 +273,7 @@ public struct UnifiedSearchView: View {
                 }
             }
             .onSubmit(of: .search) {
+                dismissKeyboard()
                 viewModel.submitManualSearch()
             }
         }
@@ -411,6 +454,32 @@ public struct UnifiedSearchView: View {
                 }
                 .padding(.horizontal, AuraTheme.horizontalMargin)
                 .padding(.top, 12)
+            } else if viewModel.hasSubmittedSearch && !hasAnyVisibleResultsForCurrentScope {
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("Ничего не найдено")
+                        .font(.system(size: 17, weight: .bold))
+                    Text("Попробуйте изменить запрос, выбрать другую вкладку или сбросить фильтр провайдера.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if viewModel.selectedProviderFilter != nil || viewModel.selectedScope != .all {
+                        Button("Сбросить фильтры") {
+                            withAnimation(AuraTheme.springSnappy) {
+                                viewModel.selectedProviderFilter = nil
+                                viewModel.selectedScope = .all
+                            }
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(AuraTheme.accentPink)
+                        .padding(.top, 4)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 28)
             }
 
             // Render Sections Based on Scope
@@ -612,14 +681,26 @@ public struct GroupedTrackResultCard: View {
                     } label: {
                         Label("Add to Playlist…", systemImage: "text.badge.plus")
                     }
+
+                    Button {
+                        OfflineDownloadManager.shared.enqueueDownload(for: activeVariant)
+                    } label: {
+                        Label(
+                            OfflineDownloadManager.shared.isDownloaded(activeVariant) ? "Downloaded Offline ✓" : "Download Offline",
+                            systemImage: OfflineDownloadManager.shared.isDownloaded(activeVariant) ? "checkmark.circle.fill" : "arrow.down.circle"
+                        )
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 19))
                         .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
             }
             .contentShape(Rectangle())
             .onTapGesture {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 UniversalAudioPlayerEngine.shared.play(activeVariant, queue: allQueueTracks)
             }
         }

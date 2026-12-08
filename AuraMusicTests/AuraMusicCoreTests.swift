@@ -3776,13 +3776,21 @@ final class AuraMusicCoreTests: XCTestCase {
         window.windowLevel = .alert + 1
 
         let hosting = UIHostingController(rootView: RootAppleMusicTabView())
-        if window.safeAreaInsets.top < 1 && window.safeAreaInsets.bottom < 1 {
-            hosting.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
-        }
         window.rootViewController = hosting
         window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+
+        // Ensure Dynamic Island-equivalent safe areas even on non-notch simulators
+        let currentInsets = hosting.view.safeAreaInsets
+        let extraTop = max(0, 59 - currentInsets.top)
+        let extraBottom = max(0, 34 - currentInsets.bottom)
+        if extraTop > 0 || extraBottom > 0 {
+            hosting.additionalSafeAreaInsets = UIEdgeInsets(top: extraTop, left: 0, bottom: extraBottom, right: 0)
+        }
 
         defer {
+            engine.activeOverlayTab = .none
             engine.isPlayerExpanded = false
             engine.pause()
             window.isHidden = true
@@ -3790,6 +3798,7 @@ final class AuraMusicCoreTests: XCTestCase {
         }
 
         engine.play(testTrack, queue: [testTrack])
+        engine.activeOverlayTab = .lyrics
         engine.isPlayerExpanded = true
 
         window.setNeedsLayout()
@@ -3802,14 +3811,19 @@ final class AuraMusicCoreTests: XCTestCase {
         XCTAssertGreaterThan(expectedBounds.height, 600)
 
         var measuredFrame = AppleMusicPlayerOverlayView.lastMeasuredFullScreenGlobalFrameForTesting
-        for _ in 0..<20 {
-            if abs(measuredFrame.height - expectedBounds.height) <= 1.0 && measuredFrame.width > 300 {
+        var measuredInsets = AppleMusicPlayerOverlayView.lastMeasuredSafeAreaInsetsForTesting
+        for _ in 0..<25 {
+            if abs(measuredFrame.height - expectedBounds.height) <= 1.0 &&
+                measuredFrame.width > 300 &&
+                measuredInsets.top >= 44 &&
+                measuredInsets.bottom >= 20 {
                 break
             }
             try await Task.sleep(nanoseconds: 50_000_000)
             window.layoutIfNeeded()
             hosting.view.layoutIfNeeded()
             measuredFrame = AppleMusicPlayerOverlayView.lastMeasuredFullScreenGlobalFrameForTesting
+            measuredInsets = AppleMusicPlayerOverlayView.lastMeasuredSafeAreaInsetsForTesting
         }
 
         // Full-screen player MUST start at y=0 and reach all the way to expectedBounds.height
@@ -3823,6 +3837,110 @@ final class AuraMusicCoreTests: XCTestCase {
         )
         XCTAssertEqual(measuredFrame.width, expectedBounds.width, accuracy: 1.0)
         XCTAssertEqual(measuredFrame.height, expectedBounds.height, accuracy: 1.0)
+
+        // Effective safe-area insets MUST preserve real Dynamic Island / Notch top inset and Home Indicator bottom inset
+        // so Lyrics & Compact Header NEVER slide up behind the Dynamic Island!
+        XCTAssertGreaterThanOrEqual(
+            measuredInsets.top,
+            44.0,
+            "Effective safeTop MUST NEVER drop to 0 — otherwise Lyrics & header slide behind Dynamic Island!"
+        )
+        XCTAssertGreaterThanOrEqual(
+            measuredInsets.bottom,
+            20.0,
+            "Effective safeBottom MUST preserve Home Indicator inset"
+        )
+        let lyricsMetrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
+            for: measuredFrame.size,
+            safeTop: measuredInsets.top,
+            safeBottom: measuredInsets.bottom,
+            overlayTab: .lyrics
+        )
+        XCTAssertGreaterThan(
+            lyricsMetrics.topGrabberPadding,
+            measuredInsets.top,
+            "Lyrics view top grabber & header MUST stay strictly below the Dynamic Island safeTop"
+        )
+    }
+
+    func testResolveEffectiveSafeAreaInsetsNeverDropsToZeroBehindDynamicIslandAndLyricsGetsMoreReadingHeight() {
+        // 1. Dynamic Island iPhone (393x852, safe area y=59...818): even if windowSafeAreaInsets were .zero,
+        //    coordinate subtraction MUST recover exact top=59 and bottom=34!
+        let diInsets = AppleMusicPlayerOverlayView.resolveEffectiveSafeAreaInsets(
+            fullGlobalFrame: CGRect(x: 0, y: 0, width: 393, height: 852),
+            safeGlobalFrame: CGRect(x: 0, y: 59, width: 393, height: 759),
+            windowSafeAreaInsets: EdgeInsets()
+        )
+        XCTAssertEqual(diInsets.top, 59, accuracy: 0.1)
+        XCTAssertEqual(diInsets.bottom, 34, accuracy: 0.1)
+
+        // 2. Frame 0 before SwiftUI PreferenceKey fires (safeGlobalFrame == .zero): windowSafeAreaInsets MUST protect top & bottom!
+        let frame0Insets = AppleMusicPlayerOverlayView.resolveEffectiveSafeAreaInsets(
+            fullGlobalFrame: CGRect(x: 0, y: 0, width: 393, height: 852),
+            safeGlobalFrame: .zero,
+            windowSafeAreaInsets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+        XCTAssertEqual(frame0Insets.top, 59, accuracy: 0.1)
+        XCTAssertEqual(frame0Insets.bottom, 34, accuracy: 0.1)
+
+        // 3. Lyrics overlay mode MUST strictly clear Dynamic Island AND compact bottom transport for more readable lines
+        let artworkMetrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
+            for: CGSize(width: 393, height: 852),
+            safeTop: 59,
+            safeBottom: 34,
+            overlayTab: .none
+        )
+        let lyricsMetrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
+            for: CGSize(width: 393, height: 852),
+            safeTop: 59,
+            safeBottom: 34,
+            overlayTab: .lyrics
+        )
+        XCTAssertGreaterThanOrEqual(lyricsMetrics.topGrabberPadding, 69, "Grabber must sit comfortably below Dynamic Island (59+10)")
+        XCTAssertLessThan(lyricsMetrics.controlsSpacing, artworkMetrics.controlsSpacing, "Lyrics mode compacts spacing for more reading space")
+        XCTAssertLessThan(lyricsMetrics.transportButtonSize, artworkMetrics.transportButtonSize, "Lyrics mode uses sleeker play button for more reading space")
+        XCTAssertGreaterThanOrEqual(lyricsMetrics.bottomPadding, 40, "Lyrics bottom bar must still clear Home Indicator")
+    }
+
+    @MainActor
+    func testUnifiedSearchViewModelTracksSubmittedSearchAndShowsLyricsOnlyOrEmptyStateCleanly() {
+        let vm = UnifiedSearchViewModel()
+        XCTAssertFalse(vm.hasSubmittedSearch)
+        XCTAssertFalse(
+            UnifiedSearchView.shouldShowResultsContainer(
+                hasSubmittedSearch: false,
+                isSearching: false,
+                hasTracks: false,
+                hasAlbums: false,
+                hasArtists: false,
+                hasLyrics: false
+            ),
+            "Fresh search screen with no query must show Browse Categories"
+        )
+        XCTAssertTrue(
+            UnifiedSearchView.shouldShowResultsContainer(
+                hasSubmittedSearch: true,
+                isSearching: false,
+                hasTracks: false,
+                hasAlbums: false,
+                hasArtists: false,
+                hasLyrics: false
+            ),
+            "Submitted search with 0 hits MUST show the empty-results container instead of reverting to Browse Categories"
+        )
+        XCTAssertTrue(
+            UnifiedSearchView.shouldShowResultsContainer(
+                hasSubmittedSearch: false,
+                isSearching: false,
+                hasTracks: false,
+                hasAlbums: false,
+                hasArtists: false,
+                hasLyrics: true
+            ),
+            "Lyrics-only search hits MUST keep the results container visible"
+        )
+        vm.clearResults()
+        XCTAssertFalse(vm.hasSubmittedSearch)
     }
 
     func testExpandedPlayerLayoutMetricsFitStrictlyInsideEveryiPhoneScreenWithoutBottomClipping() {

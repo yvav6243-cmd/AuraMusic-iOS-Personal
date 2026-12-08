@@ -52,10 +52,13 @@ private final class PlayerSheetDragController: ObservableObject {
     }
 }
 
-private struct PlayerSafeAreaInsetsPreferenceKey: PreferenceKey {
-    static var defaultValue: EdgeInsets { EdgeInsets() }
-    static func reduce(value: inout EdgeInsets, nextValue: () -> EdgeInsets) {
-        value = nextValue()
+private struct PlayerSafeGlobalFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect { .zero }
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let candidate = nextValue()
+        if candidate.width > 1 && candidate.height > 1 {
+            value = candidate
+        }
     }
 }
 
@@ -150,12 +153,12 @@ public struct AppleMusicPlayerOverlayView: View {
     @ObservedObject var player: UniversalAudioPlayerEngine = .shared
     @StateObject private var dragController = PlayerSheetDragController()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var measuredSafeInsets: EdgeInsets = Self.currentWindowSafeAreaInsets()
+    @State private var measuredSafeGlobalFrame: CGRect = .zero
 
     public static let miniPlayerBottomClearance: CGFloat = 54
 
-    /// Captures the actual rendered global window bounds of the edge-to-edge full-screen player sheet
-    /// so UIHostingController layout tests verify zero top/bottom safe-area gaps on real iOS Simulator.
+    /// Captures the actual rendered global window bounds & effective safe-area insets of the edge-to-edge
+    /// full-screen player sheet so UIHostingController layout tests verify zero bottom sliver AND zero Dynamic Island overlap.
     @MainActor internal static var lastMeasuredFullScreenGlobalFrameForTesting: CGRect = .zero
     @MainActor internal static var lastMeasuredSafeAreaInsetsForTesting: EdgeInsets = EdgeInsets()
 
@@ -178,6 +181,30 @@ public struct AppleMusicPlayerOverlayView: View {
         )
     }
 
+    /// Computes exact hardware safe-area insets by subtracting the safe-area container's global frame from the
+    /// edge-to-edge full-screen container's global frame, merged with `UIWindow.safeAreaInsets` so SwiftUI's
+    /// `GeometryProxy.safeAreaInsets == 0` quirk can NEVER drop `safeTop` to 0 behind the Dynamic Island!
+    public static func resolveEffectiveSafeAreaInsets(
+        fullGlobalFrame: CGRect,
+        safeGlobalFrame: CGRect,
+        windowSafeAreaInsets: EdgeInsets
+    ) -> EdgeInsets {
+        let hasValidFrames = fullGlobalFrame.width > 1
+            && fullGlobalFrame.height > 1
+            && safeGlobalFrame.width > 1
+            && safeGlobalFrame.height > 1
+        let computedTop: CGFloat = hasValidFrames ? max(0, safeGlobalFrame.minY - fullGlobalFrame.minY) : 0
+        let computedBottom: CGFloat = hasValidFrames ? max(0, fullGlobalFrame.maxY - safeGlobalFrame.maxY) : 0
+        let computedLeading: CGFloat = hasValidFrames ? max(0, safeGlobalFrame.minX - fullGlobalFrame.minX) : 0
+        let computedTrailing: CGFloat = hasValidFrames ? max(0, fullGlobalFrame.maxX - safeGlobalFrame.maxX) : 0
+        return EdgeInsets(
+            top: max(computedTop, windowSafeAreaInsets.top),
+            leading: max(computedLeading, windowSafeAreaInsets.leading),
+            bottom: max(computedBottom, windowSafeAreaInsets.bottom),
+            trailing: max(computedTrailing, windowSafeAreaInsets.trailing)
+        )
+    }
+
     /// Computes an ideal responsive 1:1 album cover size so the expanded player never clips or crowds
     /// controls on iPhone SE / mini (small screens) while staying lush and full-sized on 6.1" and Pro Max models.
     public static func preferredExpandedArtworkSize(for containerSize: CGSize) -> CGFloat {
@@ -187,18 +214,26 @@ public struct AppleMusicPlayerOverlayView: View {
     }
 
     /// Computes exact responsive vertical layout metrics for the full-screen player so controls, scrubber,
-    /// volume bar, and bottom tabs ALWAYS fit cleanly inside `containerSize.height` across SE, mini, 6.1", and Pro Max.
+    /// volume bar, and bottom tabs ALWAYS fit cleanly inside `containerSize.height` across SE, mini, 6.1", and Pro Max,
+    /// while strictly clearing the Dynamic Island (`safeTop`) and Home Indicator (`safeBottom`).
+    /// On `.lyrics` / `.upNext` tabs, subtly compacts bottom transport chrome to maximize readable Lyrics & Queue height.
     public static func expandedPlayerLayoutMetrics(
         for containerSize: CGSize,
         safeTop: CGFloat,
-        safeBottom: CGFloat
+        safeBottom: CGFloat,
+        overlayTab: UniversalAudioPlayerEngine.ExpandedOverlayTab = .none
     ) -> ExpandedPlayerLayoutMetrics {
         let isCompactHeight = containerSize.height < 740
-        let topGrabberPadding = max(safeTop, 14) + (isCompactHeight ? 4 : 6)
-        let grabberBottomPadding: CGFloat = isCompactHeight ? 8 : 12
-        let controlsSpacing: CGFloat = isCompactHeight ? 11 : 15
-        let bottomPadding = max(safeBottom, 16) + (isCompactHeight ? 6 : 10)
-        let transportButtonSize: CGFloat = isCompactHeight ? 68 : 76
+        let isReadingOverlay = overlayTab != .none
+        let topGrabberPadding = max(safeTop, 14) + (isCompactHeight ? 6 : 10)
+        let grabberBottomPadding: CGFloat = isCompactHeight ? 8 : 10
+        let controlsSpacing: CGFloat = isReadingOverlay
+            ? (isCompactHeight ? 8 : 10)
+            : (isCompactHeight ? 11 : 15)
+        let bottomPadding = max(safeBottom, 16) + (isReadingOverlay ? (isCompactHeight ? 4 : 6) : (isCompactHeight ? 6 : 10))
+        let transportButtonSize: CGFloat = isReadingOverlay
+            ? (isCompactHeight ? 56 : 62)
+            : (isCompactHeight ? 68 : 76)
 
         let grabberChrome: CGFloat = topGrabberPadding + 5 + grabberBottomPadding
         let lyricPillChrome: CGFloat = 54
@@ -319,21 +354,16 @@ public struct AppleMusicPlayerOverlayView: View {
                     .zIndex(-10)
             }
 
-            // 2. Safe-area probe + Persistent Floating Mini-Player (strictly inside safe area above TabBar;
+            // 2. Safe-area global frame probe + Persistent Floating Mini-Player (strictly inside safe area above TabBar;
             //    ignores keyboard so Search keyboard never shoves the mini-player or corrupts safeBottom!)
             GeometryReader { safeGeo in
-                let safeInsets = EdgeInsets(
-                    top: safeGeo.safeAreaInsets.top,
-                    leading: safeGeo.safeAreaInsets.leading,
-                    bottom: safeGeo.safeAreaInsets.bottom,
-                    trailing: safeGeo.safeAreaInsets.trailing
-                )
-                let estFullHeight = max(safeGeo.size.height + safeInsets.top + safeInsets.bottom, 568)
+                let safeFrame = safeGeo.frame(in: .global)
+                let estFullHeight = max(safeGeo.size.height + safeFrame.minY + 34, 568)
 
                 ZStack(alignment: .bottom) {
                     Color.clear
                         .allowsHitTesting(false)
-                        .preference(key: PlayerSafeAreaInsetsPreferenceKey.self, value: safeInsets)
+                        .preference(key: PlayerSafeGlobalFramePreferenceKey.self, value: safeFrame)
 
                     if let track = player.currentTrack {
                         PlayerMiniBarAnimatedShell(
@@ -353,14 +383,20 @@ public struct AppleMusicPlayerOverlayView: View {
             .zIndex(10)
 
             // 3. TRUE EDGE-TO-EDGE Full-Screen Player Sheet Layer (OUTSIDE safe-area GeometryReader!)
-            //    Covers 100% of physical window bounds from top above Dynamic Island to bottom below Home Indicator
-            //    so NO TabBar sliver, Home screen edge, or collapsed sheet corner can EVER stick out!
+            //    Covers 100% of physical window bounds from top above Dynamic Island to bottom below Home Indicator,
+            //    while computing exact safeTop/safeBottom via (safeFrame - fullFrame) so Lyrics & Header NEVER
+            //    slip behind the Dynamic Island and bottom controls NEVER collide with the Home Indicator!
             if let track = player.currentTrack {
                 GeometryReader { fullGeo in
                     let fullFrame = fullGeo.frame(in: .global)
                     let fullSize = CGSize(
                         width: max(fullGeo.size.width, 320),
                         height: max(fullGeo.size.height, 568)
+                    )
+                    let effectiveSafeInsets = Self.resolveEffectiveSafeAreaInsets(
+                        fullGlobalFrame: fullFrame,
+                        safeGlobalFrame: measuredSafeGlobalFrame,
+                        windowSafeAreaInsets: Self.currentWindowSafeAreaInsets()
                     )
                     PlayerFullScreenSheetAnimatedShell(
                         isExpanded: isExpanded,
@@ -369,8 +405,8 @@ public struct AppleMusicPlayerOverlayView: View {
                         sheetContent: ExpandedFullScreenPlayerSheetView(
                             track: track,
                             containerSize: fullSize,
-                            safeTop: measuredSafeInsets.top,
-                            safeBottom: measuredSafeInsets.bottom,
+                            safeTop: effectiveSafeInsets.top,
+                            safeBottom: effectiveSafeInsets.bottom,
                             isVisible: isExpanded,
                             dragController: dragController
                         )
@@ -379,9 +415,13 @@ public struct AppleMusicPlayerOverlayView: View {
                     .clipped()
                     .onAppear {
                         Self.lastMeasuredFullScreenGlobalFrameForTesting = fullFrame
+                        Self.lastMeasuredSafeAreaInsetsForTesting = effectiveSafeInsets
                     }
                     .onChange(of: fullFrame) { _, updatedFrame in
                         Self.lastMeasuredFullScreenGlobalFrameForTesting = updatedFrame
+                    }
+                    .onChange(of: effectiveSafeInsets) { _, updatedInsets in
+                        Self.lastMeasuredSafeAreaInsetsForTesting = updatedInsets
                     }
                 }
                 .ignoresSafeArea(.all)
@@ -389,10 +429,9 @@ public struct AppleMusicPlayerOverlayView: View {
                 .zIndex(20)
             }
         }
-        .onPreferenceChange(PlayerSafeAreaInsetsPreferenceKey.self) { newInsets in
-            Self.lastMeasuredSafeAreaInsetsForTesting = newInsets
-            if measuredSafeInsets != newInsets {
-                measuredSafeInsets = newInsets
+        .onPreferenceChange(PlayerSafeGlobalFramePreferenceKey.self) { newSafeFrame in
+            if newSafeFrame.width > 1 && newSafeFrame.height > 1 && measuredSafeGlobalFrame != newSafeFrame {
+                measuredSafeGlobalFrame = newSafeFrame
             }
         }
         .onAppear {
@@ -576,7 +615,8 @@ private struct ExpandedFullScreenPlayerSheetView: View {
         let metrics = AppleMusicPlayerOverlayView.expandedPlayerLayoutMetrics(
             for: containerSize,
             safeTop: safeTop,
-            safeBottom: safeBottom
+            safeBottom: safeBottom,
+            overlayTab: player.activeOverlayTab
         )
 
         ZStack {
@@ -636,8 +676,31 @@ private struct ExpandedFullScreenPlayerSheetView: View {
                     .frame(height: 8)
                     .allowsHitTesting(false)
 
-                // Track Info, Scrubber, Transport Controls & Bottom Mode Bar
+                // Track Info, Status Feedback, Scrubber, Transport Controls & Bottom Mode Bar
                 VStack(spacing: metrics.controlsSpacing) {
+                    if let statusBanner = player.playbackStatusBanner, !statusBanner.isEmpty {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            player.play(track, queue: [track] + player.upNextQueue)
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text(statusBanner)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule(style: .continuous).fill(Color.white.opacity(0.18)))
+                        }
+                        .buttonStyle(AuraTactileTransportButtonStyle())
+                        .transition(.opacity)
+                    }
+
                     if player.activeOverlayTab == .none {
                         trackTitleAndActionsRow(track: track)
                             .transition(.opacity)
@@ -722,26 +785,30 @@ private struct ExpandedFullScreenPlayerSheetView: View {
     private func compactNowPlayingHeader(track: UniversalTrack, artworkURL: URL?) -> some View {
         let isFav = persistence.isTrackFavorite(track.id)
         return HStack(spacing: 12) {
-            AuraArtworkView(url: artworkURL, size: 48, cornerRadius: 8)
-                .equatable()
-                .onTapGesture {
-                    withAnimation(AuraTheme.springInteractive) {
-                        player.activeOverlayTab = .none
-                    }
+            HStack(spacing: 12) {
+                AuraArtworkView(url: artworkURL, size: 48, cornerRadius: 8)
+                    .equatable()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(track.artist)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
                 }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(track.artist)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(1)
+                Spacer(minLength: 4)
             }
-
-            Spacer()
+            .contentShape(Rectangle())
+            .onTapGesture {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(AuraTheme.springInteractive) {
+                    player.activeOverlayTab = .none
+                }
+            }
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -749,12 +816,15 @@ private struct ExpandedFullScreenPlayerSheetView: View {
             } label: {
                 Image(systemName: isFav ? "star.fill" : "star")
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(isFav ? AuraTheme.accentPink : .white.opacity(0.8))
+                    .foregroundStyle(isFav ? AuraTheme.accentPink : .white.opacity(0.85))
                     .symbolEffect(.bounce, value: isFav)
-                    .padding(8)
-                    .background(Circle().fill(.white.opacity(0.15)))
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(.white.opacity(0.16)))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(AuraTactileTransportButtonStyle())
+            .accessibilityLabel(isFav ? "Remove Favorite" : "Favorite")
         }
     }
 
@@ -1021,45 +1091,55 @@ private struct ExpandedFullScreenPlayerSheetView: View {
         HStack {
             // Synchronized Lyrics Toggle
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(AuraTheme.springInteractive) {
                     player.activeOverlayTab = (player.activeOverlayTab == .lyrics) ? .none : .lyrics
                 }
             } label: {
                 Image(systemName: "quote.bubble.fill")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(player.activeOverlayTab == .lyrics ? Color.black : Color.white.opacity(0.8))
+                    .foregroundStyle(player.activeOverlayTab == .lyrics ? Color.black : Color.white.opacity(0.84))
                     .frame(width: 40, height: 40)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(player.activeOverlayTab == .lyrics ? Color.white : Color.clear)
                     )
+                    .frame(width: 48, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(AuraTactileTransportButtonStyle())
+            .accessibilityLabel("Lyrics")
 
             Spacer()
 
             // Native AirPlay / Bluetooth Audio Route Picker
             AirPlayRoutePickerButton(tintColor: .white)
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
 
             Spacer()
 
             // Up Next Queue Toggle
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(AuraTheme.springInteractive) {
                     player.activeOverlayTab = (player.activeOverlayTab == .upNext) ? .none : .upNext
                 }
             } label: {
                 Image(systemName: "list.bullet")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(player.activeOverlayTab == .upNext ? Color.black : Color.white.opacity(0.8))
+                    .foregroundStyle(player.activeOverlayTab == .upNext ? Color.black : Color.white.opacity(0.84))
                     .frame(width: 40, height: 40)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(player.activeOverlayTab == .upNext ? Color.white : Color.clear)
                     )
+                    .frame(width: 48, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(AuraTactileTransportButtonStyle())
+            .accessibilityLabel("Up Next Queue")
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
     }
 
     // MARK: - Up Next Queue Overlay (Shuffle, Repeat, Drag-and-Drop Queue)

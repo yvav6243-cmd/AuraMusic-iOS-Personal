@@ -679,18 +679,18 @@ public struct CustomLyricsStudioSheet: View {
                                 Button("-0.5с") {
                                     adjustPauseDuration(id: entry.id, delta: -0.5)
                                 }
-                                .font(.system(size: 11, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .font(.system(size: 12, weight: .bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                                 .background(Capsule().fill(Color.primary.opacity(0.08)))
                                 .buttonStyle(.plain)
 
                                 Button("+0.5с") {
                                     adjustPauseDuration(id: entry.id, delta: 0.5)
                                 }
-                                .font(.system(size: 11, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .font(.system(size: 12, weight: .bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                                 .background(Capsule().fill(Color.primary.opacity(0.08)))
                                 .buttonStyle(.plain)
                             }
@@ -771,6 +771,7 @@ public struct CustomLyricsStudioSheet: View {
             }
         }
         .listStyle(.plain)
+        .scrollDismissesKeyboard(.interactively)
     }
 
     // MARK: - 5. Bulk Paste Sheet
@@ -1055,6 +1056,7 @@ private struct CustomLyricEntryEditorSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(isNew ? (kind == .pause ? "Новая пауза" : "Новая строка") : "Редактирование")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

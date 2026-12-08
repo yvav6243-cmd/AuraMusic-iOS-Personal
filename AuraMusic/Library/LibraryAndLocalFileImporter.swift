@@ -855,7 +855,9 @@ public struct ArtistDetailPageView: View {
 public struct AlbumDetailPageView: View {
     public let album: UniversalAlbum
     @ObservedObject var persistence: PersistenceController = .shared
+    @ObservedObject var downloadManager: OfflineDownloadManager = .shared
     @State private var loadedTracks: [UniversalTrack] = []
+    @State private var playlistPickerTrack: UniversalTrack? = nil
 
     public init(album: UniversalAlbum) {
         self.album = album
@@ -942,9 +944,56 @@ public struct AlbumDetailPageView: View {
 
                         Spacer()
 
-                        Text(persistence.effectiveFormattedDuration(for: track))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        if downloadManager.isDownloaded(track) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.green)
+                        } else if downloadManager.isDownloadingOrQueued(track) {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        }
+
+                        let formattedDur = persistence.effectiveFormattedDuration(for: track)
+                        if !formattedDur.isEmpty {
+                            Text(formattedDur)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Menu {
+                            Button {
+                                UniversalAudioPlayerEngine.shared.playNext(track)
+                            } label: {
+                                Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                            }
+                            Button {
+                                persistence.toggleFavorite(track)
+                            } label: {
+                                Label(
+                                    persistence.isTrackFavorite(track.id) ? "Undo Favorite" : "Favorite",
+                                    systemImage: persistence.isTrackFavorite(track.id) ? "star.slash" : "star"
+                                )
+                            }
+                            Button {
+                                playlistPickerTrack = track
+                            } label: {
+                                Label("Add to a Playlist…", systemImage: "text.badge.plus")
+                            }
+                            Button {
+                                downloadManager.enqueueDownload(for: track)
+                            } label: {
+                                Label(
+                                    downloadManager.isDownloaded(track) ? "Downloaded Offline ✓" : "Download Offline",
+                                    systemImage: downloadManager.isDownloaded(track) ? "checkmark.circle.fill" : "arrow.down.circle"
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -954,6 +1003,9 @@ public struct AlbumDetailPageView: View {
             }
         }
         .contentMargins(.bottom, 88, for: .scrollContent)
+        .sheet(item: $playlistPickerTrack) { picked in
+            AddToPlaylistPickerSheet(track: picked)
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

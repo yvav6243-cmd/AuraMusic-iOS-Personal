@@ -1883,7 +1883,7 @@ private struct SyncedLyricTextRowView: View, Equatable {
                     )
             }
         }
-        .scaleEffect(isCurrent ? 1.04 : 0.96, anchor: .leading)
+        .scaleEffect(isCurrent ? 1.0 : 0.94, anchor: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
         .padding(.horizontal, 14)
@@ -2095,20 +2095,24 @@ public struct SynchronizedLyricsView: View {
     }
 
     private var lyricsHeaderBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if let doc = lyricsService.activeDocument,
                doc.hasTranslationAvailable && lyricsService.lyricsMode == .standard {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                         showTranslationOverlay.toggle()
                     }
                 } label: {
                     Image(systemName: "character.bubble.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(showTranslationOverlay ? Color.black : Color.white)
-                        .padding(7)
+                        .frame(width: 34, height: 34)
                         .background(Circle().fill(showTranslationOverlay ? Color.white : Color.white.opacity(0.18)))
+                        .frame(width: 42, height: 42)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
             }
 
             Spacer()
@@ -2116,19 +2120,24 @@ public struct SynchronizedLyricsView: View {
             // 1-Tap Quick Open Custom Lyrics Studio
             if player.currentTrack != nil {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showCustomLyricsStudio = true
                 } label: {
                     Image(systemName: "pencil")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
-                        .padding(8)
+                        .frame(width: 34, height: 34)
                         .background(Circle().fill(.white.opacity(0.16)))
+                        .frame(width: 42, height: 42)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Редактор своей лирики")
             }
 
             // Magnifying glass (лупа): opens Custom Lyrics controls, offline lyrics sync & manual LRCLIB search!
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let cleaned = LyricsService.extractCleanTitleAndArtist(
                     rawTitle: player.currentTrack?.title ?? "",
                     rawArtist: player.currentTrack?.artist ?? ""
@@ -2138,14 +2147,18 @@ public struct SynchronizedLyricsView: View {
                 showManualSearchSheet = true
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white)
-                    .padding(8)
+                    .frame(width: 34, height: 34)
                     .background(Circle().fill(.white.opacity(0.16)))
+                    .frame(width: 42, height: 42)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Поиск и настройка лирики")
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 2)
     }
 
     private func syncActiveLineAndDots(at time: TimeInterval, in doc: TrackLyricsDocument) -> Int? {

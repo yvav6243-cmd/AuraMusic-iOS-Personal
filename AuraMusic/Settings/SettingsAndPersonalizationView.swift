@@ -8,6 +8,7 @@ public struct SettingsAndPersonalizationView: View {
     @ObservedObject var credentials: ProviderCredentialsStore = .shared
     @ObservedObject var persistence: PersistenceController = .shared
     @ObservedObject var downloadManager: OfflineDownloadManager = .shared
+    @Environment(\.dismiss) private var dismiss
 
     @State private var musicKitStatus: MusicAuthorization.Status = MusicAuthorization.currentStatus
     @State private var showBackupExporter: Bool = false
@@ -197,6 +198,14 @@ public struct SettingsAndPersonalizationView: View {
                 }
             }
             .navigationTitle("Settings")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                        .foregroundStyle(AuraTheme.accentPink)
+                }
+            }
             .fileExporter(
                 isPresented: $showBackupExporter,
                 document: backupDocument,
