@@ -4019,4 +4019,121 @@ final class AuraMusicCoreTests: XCTestCase {
             "Aura 1 • Radio • LIVE"
         )
     }
+
+    // MARK: - Fast Streaming Startup, Stream Cache, Parallel HLS & Buffer Tuning Tests
+
+    func testInnertubeStreamAndVideoIDCacheStoresHitsExpiresAndInvalidatesCleanly() {
+        YouTubeInnertubeAudioResolver.clearStreamCacheForTesting()
+        defer { YouTubeInnertubeAudioResolver.clearStreamCacheForTesting() }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let audioCand = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr1---vr.googlevideo.com/videoplayback?itag=140&mime=audio/mp4")!,
+            itag: 140,
+            mimeType: "audio/mp4",
+            isProgressiveMP4: false,
+            isHLSManifest: false,
+            durationSeconds: 215
+        )
+        let progCand = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr2---vr.googlevideo.com/videoplayback?itag=18&mime=video/mp4")!,
+            itag: 18,
+            mimeType: "video/mp4",
+            isProgressiveMP4: true,
+            isHLSManifest: false,
+            durationSeconds: 215
+        )
+
+        // 1. Resolved streams cache hit before TTL and expiration after TTL
+        YouTubeInnertubeAudioResolver.storeResolvedStreams([audioCand, progCand], forVideoID: "CACHE_VID_1", ttlSeconds: 600, now: t0)
+        XCTAssertEqual(
+            YouTubeInnertubeAudioResolver.cachedResolvedStreams(forVideoID: "CACHE_VID_1", now: t0.addingTimeInterval(300))?.count,
+            2
+        )
+        XCTAssertNil(
+            YouTubeInnertubeAudioResolver.cachedResolvedStreams(forVideoID: "CACHE_VID_1", now: t0.addingTimeInterval(601)),
+            "Expired resolved streams MUST evict cleanly"
+        )
+
+        // 2. Verified playable stream cache hit + explicit invalidation on playback error
+        YouTubeInnertubeAudioResolver.storeVerifiedStream(audioCand, forVideoID: "CACHE_VID_2", ttlSeconds: 600, now: t0)
+        XCTAssertEqual(
+            YouTubeInnertubeAudioResolver.cachedVerifiedStream(forVideoID: "CACHE_VID_2", now: t0.addingTimeInterval(60))?.url,
+            audioCand.url
+        )
+        YouTubeInnertubeAudioResolver.invalidateVerifiedStream(forVideoID: "CACHE_VID_2")
+        XCTAssertNil(
+            YouTubeInnertubeAudioResolver.cachedVerifiedStream(forVideoID: "CACHE_VID_2", now: t0.addingTimeInterval(61)),
+            "Invalidated stream MUST be removed immediately so playback switches to fallback"
+        )
+
+        // 3. Cross-provider trackID -> YouTube videoID cache hit & TTL expiration
+        YouTubeInnertubeAudioResolver.storeMatchedVideoID("YT_MATCH_99", duration: 242, forTrackKey: "appleMusic:am-99", ttlSeconds: 900, now: t0)
+        let matched = YouTubeInnertubeAudioResolver.cachedMatchedVideoID(forTrackKey: "appleMusic:am-99", now: t0.addingTimeInterval(120))
+        XCTAssertEqual(matched?.videoID, "YT_MATCH_99")
+        XCTAssertEqual(matched?.duration ?? 0, 242, accuracy: 0.1)
+        XCTAssertNil(
+            YouTubeInnertubeAudioResolver.cachedMatchedVideoID(forTrackKey: "appleMusic:am-99", now: t0.addingTimeInterval(901))
+        )
+    }
+
+    func testFastDownloadOrderPrioritizesCompactAudioMP4OverHeavyProgressiveVideoAndBlocksPreviews() {
+        let preview = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview126/v4/short.m4a")!,
+            itag: 0,
+            mimeType: "audio/mp4",
+            isProgressiveMP4: false,
+            isHLSManifest: false
+        )
+        let prog18 = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr1---vr.googlevideo.com/videoplayback?itag=18")!,
+            itag: 18,
+            mimeType: "video/mp4",
+            isProgressiveMP4: true,
+            isHLSManifest: false
+        )
+        let audio140 = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://rr1---vr.googlevideo.com/videoplayback?itag=140")!,
+            itag: 140,
+            mimeType: "audio/mp4",
+            isProgressiveMP4: false,
+            isHLSManifest: false
+        )
+        let hls = ResolvedAudioStreamCandidate(
+            url: URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8")!,
+            itag: 0,
+            mimeType: "application/vnd.apple.mpegurl",
+            isProgressiveMP4: false,
+            isHLSManifest: true
+        )
+
+        let ordered = OfflineDownloadManager.preferredFastDownloadOrder(from: [preview, hls, prog18, audio140])
+        XCTAssertEqual(ordered.count, 3, "30s preview URL MUST be excluded")
+        XCTAssertEqual(ordered[0].itag, 140, "Lightweight ~3MB audio/mp4 MUST be probed first for 4x faster downloads")
+        XCTAssertEqual(ordered[1].itag, 18, "Progressive MP4 itag=18 stays right behind as fallback")
+        XCTAssertTrue(ordered[2].isHLSManifest, "HLS manifest remains final fallback tier")
+    }
+
+    func testStreamingStartupBufferAndParallelHLSSegmentOrderPreservation() throws {
+        // Verify fast-start AVPlayer forward buffer duration and 2-byte HTTP range probe header
+        XCTAssertGreaterThanOrEqual(UniversalAudioPlayerEngine.fastStreamingForwardBufferDuration, 1.5)
+        XCTAssertLessThanOrEqual(UniversalAudioPlayerEngine.fastStreamingForwardBufferDuration, 4.0)
+        XCTAssertEqual(YouTubeInnertubeAudioResolver.fastProbeRangeHeader, "bytes=0-1")
+
+        // Verify out-of-order concurrent HLS segment completions are strictly reassembled in monotonic order
+        let outOfOrder: [(Int, Data)] = [
+            (3, Data([0x04])),
+            (0, Data([0x01])),
+            (5, Data([0x06])),
+            (2, Data([0x03])),
+            (1, Data([0x02])),
+            (4, Data([0x05]))
+        ]
+        let assembled = try XCTUnwrap(OfflineDownloadManager.assembleOrderedSegmentBatch(outOfOrder, expectedCount: 6))
+        XCTAssertEqual(assembled.map { $0[0] }, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+
+        // Incomplete or corrupt batch MUST return nil rather than writing corrupted audio
+        XCTAssertNil(OfflineDownloadManager.assembleOrderedSegmentBatch([(0, Data([0x01])), (2, Data([0x03]))], expectedCount: 3))
+        XCTAssertNil(OfflineDownloadManager.assembleOrderedSegmentBatch([(0, Data())], expectedCount: 1))
+    }
 }

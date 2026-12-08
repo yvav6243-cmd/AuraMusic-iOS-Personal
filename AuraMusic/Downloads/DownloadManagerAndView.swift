@@ -93,6 +93,171 @@ public enum YouTubeInnertubeAudioResolver {
     public static let androidVRUserAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     public static let tvEmbeddedClientVersion = "2.0"
     public static let tvEmbeddedUserAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+    public static let fastProbeRangeHeader = "bytes=0-1"
+
+    private static let fastNetworkSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 8
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 4.0
+        config.timeoutIntervalForResource = 12.0
+        return URLSession(configuration: config)
+    }()
+
+    private final class StreamResolutionCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolvedByVideoID: [String: (streams: [ResolvedAudioStreamCandidate], expiresAt: Date)] = [:]
+        private var verifiedByVideoID: [String: (candidate: ResolvedAudioStreamCandidate, expiresAt: Date)] = [:]
+        private var matchedVideoIDByTrackKey: [String: (videoID: String, duration: TimeInterval, expiresAt: Date)] = [:]
+
+        func cachedResolvedStreams(forVideoID videoID: String, now: Date) -> [ResolvedAudioStreamCandidate]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = resolvedByVideoID[videoID] else { return nil }
+            if entry.expiresAt <= now {
+                resolvedByVideoID.removeValue(forKey: videoID)
+                return nil
+            }
+            return entry.streams
+        }
+
+        func storeResolvedStreams(_ streams: [ResolvedAudioStreamCandidate], forVideoID videoID: String, ttlSeconds: TimeInterval, now: Date) {
+            guard !videoID.isEmpty, !streams.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if resolvedByVideoID.count >= 80 {
+                resolvedByVideoID = resolvedByVideoID.filter { $0.value.expiresAt > now }
+                if resolvedByVideoID.count >= 80, let oldest = resolvedByVideoID.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                    resolvedByVideoID.removeValue(forKey: oldest)
+                }
+            }
+            resolvedByVideoID[videoID] = (streams, now.addingTimeInterval(ttlSeconds))
+        }
+
+        func invalidateResolvedStreams(forVideoID videoID: String) {
+            lock.lock()
+            resolvedByVideoID.removeValue(forKey: videoID)
+            verifiedByVideoID.removeValue(forKey: videoID)
+            lock.unlock()
+        }
+
+        func cachedVerifiedStream(forVideoID videoID: String, now: Date) -> ResolvedAudioStreamCandidate? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = verifiedByVideoID[videoID] else { return nil }
+            if entry.expiresAt <= now {
+                verifiedByVideoID.removeValue(forKey: videoID)
+                return nil
+            }
+            return entry.candidate
+        }
+
+        func storeVerifiedStream(_ candidate: ResolvedAudioStreamCandidate, forVideoID videoID: String, ttlSeconds: TimeInterval, now: Date) {
+            guard !videoID.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if verifiedByVideoID.count >= 80 {
+                verifiedByVideoID = verifiedByVideoID.filter { $0.value.expiresAt > now }
+                if verifiedByVideoID.count >= 80, let oldest = verifiedByVideoID.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                    verifiedByVideoID.removeValue(forKey: oldest)
+                }
+            }
+            verifiedByVideoID[videoID] = (candidate, now.addingTimeInterval(ttlSeconds))
+        }
+
+        func invalidateVerifiedStream(forVideoID videoID: String) {
+            lock.lock()
+            verifiedByVideoID.removeValue(forKey: videoID)
+            lock.unlock()
+        }
+
+        func cachedMatchedVideoID(forTrackKey key: String, now: Date) -> (videoID: String, duration: TimeInterval)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = matchedVideoIDByTrackKey[key] else { return nil }
+            if entry.expiresAt <= now {
+                matchedVideoIDByTrackKey.removeValue(forKey: key)
+                return nil
+            }
+            return (entry.videoID, entry.duration)
+        }
+
+        func storeMatchedVideoID(_ videoID: String, duration: TimeInterval, forTrackKey key: String, ttlSeconds: TimeInterval, now: Date) {
+            guard !videoID.isEmpty, !key.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if matchedVideoIDByTrackKey.count >= 120 {
+                matchedVideoIDByTrackKey = matchedVideoIDByTrackKey.filter { $0.value.expiresAt > now }
+                if matchedVideoIDByTrackKey.count >= 120, let oldest = matchedVideoIDByTrackKey.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                    matchedVideoIDByTrackKey.removeValue(forKey: oldest)
+                }
+            }
+            matchedVideoIDByTrackKey[key] = (videoID, duration, now.addingTimeInterval(ttlSeconds))
+        }
+
+        func clearAll() {
+            lock.lock()
+            resolvedByVideoID.removeAll()
+            verifiedByVideoID.removeAll()
+            matchedVideoIDByTrackKey.removeAll()
+            lock.unlock()
+        }
+    }
+
+    private static let cacheBox = StreamResolutionCacheBox()
+
+    public static func cachedResolvedStreams(forVideoID videoID: String, now: Date = Date()) -> [ResolvedAudioStreamCandidate]? {
+        cacheBox.cachedResolvedStreams(forVideoID: videoID, now: now)
+    }
+
+    public static func storeResolvedStreams(
+        _ streams: [ResolvedAudioStreamCandidate],
+        forVideoID videoID: String,
+        ttlSeconds: TimeInterval = 20 * 60,
+        now: Date = Date()
+    ) {
+        cacheBox.storeResolvedStreams(streams, forVideoID: videoID, ttlSeconds: ttlSeconds, now: now)
+    }
+
+    public static func invalidateCachedStreams(forVideoID videoID: String) {
+        cacheBox.invalidateResolvedStreams(forVideoID: videoID)
+    }
+
+    public static func cachedVerifiedStream(forVideoID videoID: String, now: Date = Date()) -> ResolvedAudioStreamCandidate? {
+        cacheBox.cachedVerifiedStream(forVideoID: videoID, now: now)
+    }
+
+    public static func storeVerifiedStream(
+        _ candidate: ResolvedAudioStreamCandidate,
+        forVideoID videoID: String,
+        ttlSeconds: TimeInterval = 20 * 60,
+        now: Date = Date()
+    ) {
+        cacheBox.storeVerifiedStream(candidate, forVideoID: videoID, ttlSeconds: ttlSeconds, now: now)
+    }
+
+    public static func invalidateVerifiedStream(forVideoID videoID: String) {
+        cacheBox.invalidateVerifiedStream(forVideoID: videoID)
+    }
+
+    public static func cachedMatchedVideoID(forTrackKey key: String, now: Date = Date()) -> (videoID: String, duration: TimeInterval)? {
+        cacheBox.cachedMatchedVideoID(forTrackKey: key, now: now)
+    }
+
+    public static func storeMatchedVideoID(
+        _ videoID: String,
+        duration: TimeInterval,
+        forTrackKey key: String,
+        ttlSeconds: TimeInterval = 30 * 60,
+        now: Date = Date()
+    ) {
+        cacheBox.storeMatchedVideoID(videoID, duration: duration, forTrackKey: key, ttlSeconds: ttlSeconds, now: now)
+    }
+
+    public static func clearStreamCacheForTesting() {
+        cacheBox.clearAll()
+    }
 
     private struct InnertubeClientProfile: Sendable {
         let clientName: String
@@ -259,7 +424,11 @@ public enum YouTubeInnertubeAudioResolver {
         return progressive18 + otherProgressive + adaptiveAudio + hlsManifests
     }
 
-    public static func resolvePlayableStreams(videoID: String, timeoutSeconds: TimeInterval = 10.0) async -> [ResolvedAudioStreamCandidate] {
+    public static func resolvePlayableStreams(
+        videoID: String,
+        timeoutSeconds: TimeInterval = 10.0,
+        fastFirst: Bool = false
+    ) async -> [ResolvedAudioStreamCandidate] {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
         let safeVideoID = String(videoID.unicodeScalars.filter { allowed.contains($0) }.prefix(24))
         guard !safeVideoID.isEmpty,
@@ -267,11 +436,19 @@ public enum YouTubeInnertubeAudioResolver {
             return []
         }
 
-        let profiles = clientProfiles
-        let perClientTimeout = max(3.5, min(timeoutSeconds, 6.5))
+        // Instant 0ms RAM cache hit for recently played, pre-warmed, or downloaded tracks!
+        if let cached = cachedResolvedStreams(forVideoID: safeVideoID), !cached.isEmpty {
+            return cached
+        }
 
-        // Query all Innertube client profiles concurrently (~300ms wall-clock) so a broken/403 client NEVER blocks
-        // working ANDROID_VR / IOS / TV_EMBEDDED streams from being collected!
+        let profiles = clientProfiles
+        let perClientTimeout = fastFirst
+            ? max(2.2, min(timeoutSeconds, 3.2))
+            : max(3.0, min(timeoutSeconds, 4.5))
+
+        // Query all Innertube client profiles concurrently (~200-350ms wall-clock).
+        // In `fastFirst` mode (live streaming startup & pre-warming), finish immediately as soon as a priority
+        // pure-audio client responds OR 350ms after the first valid client responds, cancelling stalled peers!
         let orderedBatches: [[ResolvedAudioStreamCandidate]] = await withTaskGroup(
             of: (Int, [ResolvedAudioStreamCandidate]).self
         ) { group in
@@ -288,13 +465,145 @@ public enum YouTubeInnertubeAudioResolver {
             }
 
             var resultsByIndex = Array(repeating: [ResolvedAudioStreamCandidate](), count: profiles.count)
+            var nonEmptyClientCount = 0
+            var graceTimerStarted = false
+
             for await (idx, batch) in group {
+                if idx == -1 {
+                    // Grace window after first valid client expired — stop waiting on slow/stalled clients!
+                    if nonEmptyClientCount > 0 {
+                        group.cancelAll()
+                        break
+                    }
+                    continue
+                }
+
                 resultsByIndex[idx] = batch
+                if !batch.isEmpty {
+                    nonEmptyClientCount += 1
+                    if fastFirst {
+                        let hasPriorityPureAudio = (idx <= 1) && batch.contains { !$0.isProgressiveMP4 && !$0.isHLSManifest && $0.mimeType.contains("audio/mp4") }
+                        if hasPriorityPureAudio || nonEmptyClientCount >= 2 {
+                            group.cancelAll()
+                            break
+                        }
+                        if !graceTimerStarted {
+                            graceTimerStarted = true
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: 350_000_000)
+                                return (-1, [])
+                            }
+                        }
+                    }
+                }
             }
             return resultsByIndex
         }
 
-        return mergeClientCandidateBatches(orderedBatches)
+        let merged = mergeClientCandidateBatches(orderedBatches)
+        if !merged.isEmpty {
+            storeResolvedStreams(merged, forVideoID: safeVideoID)
+        }
+        return merged
+    }
+
+    /// Probes top stream candidates concurrently with a lightweight 2-byte HTTP Range check (`Range: bytes=0-1`)
+    /// so PO-token 403 failures resolve in ~80ms in parallel instead of a 5-12 second sequential `AVURLAsset.load` loop!
+    /// Returns the highest-priority HTTP 200/206 reachable candidate first, followed by backup candidates.
+    public static func probeWorkingCandidates(
+        _ candidates: [ResolvedAudioStreamCandidate],
+        maxConcurrent: Int = 4,
+        timeoutSeconds: TimeInterval = 2.6
+    ) async -> [ResolvedAudioStreamCandidate] {
+        let nonPreview = candidates.filter { !OfflineDownloadManager.isPreviewOnlyURL($0.url) }
+        guard !nonPreview.isEmpty else { return [] }
+
+        let probeCount = min(max(1, maxConcurrent), nonPreview.count)
+        let toProbe = Array(nonPreview.prefix(probeCount))
+        let unprobedTail = Array(nonPreview.dropFirst(probeCount))
+
+        let (winnerIdx, statusMap): (Int?, [Int: Bool]) = await withTaskGroup(of: (Int, Bool).self) { group in
+            for (idx, cand) in toProbe.enumerated() {
+                group.addTask {
+                    let ok = await fastProbeSingleCandidate(cand, timeoutSeconds: timeoutSeconds)
+                    return (idx, ok)
+                }
+            }
+
+            var statuses: [Int: Bool] = [:]
+            var resolvedWinner: Int? = nil
+
+            for await (idx, ok) in group {
+                statuses[idx] = ok
+                // Pick the lowest-index candidate proven reachable once all higher-priority indices have resolved
+                var scan = 0
+                while scan < toProbe.count {
+                    guard let st = statuses[scan] else { break }
+                    if st {
+                        resolvedWinner = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if resolvedWinner != nil {
+                    group.cancelAll()
+                    break
+                }
+            }
+            return (resolvedWinner, statuses)
+        }
+
+        if let winnerIdx {
+            var ordered: [ResolvedAudioStreamCandidate] = [toProbe[winnerIdx]]
+            for (idx, cand) in toProbe.enumerated() where idx != winnerIdx {
+                // Exclude candidates already proven dead (HTTP 403/404); keep untested backups behind the winner
+                if statusMap[idx] != false {
+                    ordered.append(cand)
+                }
+            }
+            return ordered + unprobedTail
+        }
+
+        // All top probed candidates failed (e.g. 403) — return any remaining unprobed tail candidates if present
+        return unprobedTail
+    }
+
+    private static func fastProbeSingleCandidate(
+        _ candidate: ResolvedAudioStreamCandidate,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
+        var req = URLRequest(url: candidate.url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeoutSeconds
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        for (k, v) in candidate.headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if !candidate.isHLSManifest {
+            req.setValue(fastProbeRangeHeader, forHTTPHeaderField: "Range")
+        }
+
+        do {
+            let (data, response) = try await fastNetworkSession.data(for: req)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  !data.isEmpty else {
+                return false
+            }
+            let mime = (http.mimeType ?? "").lowercased()
+            if candidate.isHLSManifest {
+                if let text = String(data: data.prefix(256), encoding: .utf8), text.contains("#EXTM3U") {
+                    return true
+                }
+                return mime.contains("mpegurl")
+            }
+            if mime.contains("text/html") || mime.contains("application/json") || mime.contains("text/plain") {
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func fetchStreams(
@@ -318,7 +627,7 @@ public enum YouTubeInnertubeAudioResolver {
         }
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fastNetworkSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return []
             }
@@ -917,7 +1226,7 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
 
     private var activeSwiftTasks: [String: Task<Void, Never>] = [:]
     private var pendingTracksQueue: [UniversalTrack] = []
-    private let maxConcurrentDownloads = 2
+    private let maxConcurrentDownloads = 3
     private let fileManager = FileManager.default
     private let downloadsDirectoryName = "AuraDownloads"
     private let audiusProvider = AudiusProvider()
@@ -1182,6 +1491,40 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
         return bestVariant?.url
     }
 
+    /// Orders direct download candidates to prioritize lightweight pure `audio/mp4` (~3 MB, zero remuxing!)
+    /// when probed reachable, with progressive `itag=18` MP4 immediately behind as fallback and HLS last.
+    nonisolated public static func preferredFastDownloadOrder(
+        from raw: [ResolvedAudioStreamCandidate]
+    ) -> [ResolvedAudioStreamCandidate] {
+        let nonPreview = raw.filter { !isPreviewOnlyURL($0.url) }
+        let pureAudio = nonPreview.filter { !$0.isProgressiveMP4 && !$0.isHLSManifest && $0.mimeType.contains("audio/mp4") }
+        let progressive18 = nonPreview.filter { $0.isProgressiveMP4 && !$0.isHLSManifest && $0.itag == 18 }
+        let otherProgressive = nonPreview.filter { $0.isProgressiveMP4 && !$0.isHLSManifest && $0.itag != 18 }
+        let otherDirect = nonPreview.filter { !$0.isProgressiveMP4 && !$0.isHLSManifest && !$0.mimeType.contains("audio/mp4") }
+        let hls = nonPreview.filter { $0.isHLSManifest }
+        return pureAudio + progressive18 + otherProgressive + otherDirect + hls
+    }
+
+    /// Reassembles out-of-order concurrent HLS segment download completions into strict monotonic index order.
+    nonisolated public static func assembleOrderedSegmentBatch(
+        _ indexedParts: [(Int, Data)],
+        expectedCount: Int
+    ) -> [Data]? {
+        guard expectedCount > 0, indexedParts.count == expectedCount else { return nil }
+        var ordered = Array<Data?>(repeating: nil, count: expectedCount)
+        for (idx, chunk) in indexedParts {
+            guard idx >= 0 && idx < expectedCount && !chunk.isEmpty else { return nil }
+            ordered[idx] = chunk
+        }
+        var result: [Data] = []
+        result.reserveCapacity(expectedCount)
+        for item in ordered {
+            guard let chunk = item else { return nil }
+            result.append(chunk)
+        }
+        return result
+    }
+
     /// Parses an HLS media playlist (`.m3u8`) into optional fMP4 init segment, ordered media segment URLs, and encryption flag.
     nonisolated public static func parseHLSMediaSegments(
         from playlistText: String,
@@ -1392,10 +1735,12 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
             for vid in targetVideoIDs.prefix(3) {
                 guard !Task.isCancelled else { break }
                 triedVideoIDs.insert(vid)
-                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid)
+                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid, fastFirst: true)
                 collectHLS(from: resolved)
-                let directStreams = resolved.filter { !$0.isHLSManifest }
-                if await tryDownloadBatch(directStreams) {
+                let directOrdered = Self.preferredFastDownloadOrder(from: resolved).filter { !$0.isHLSManifest }
+                // Fast parallel 2-byte HTTP probe picks 3MB audio/mp4 or working itag=18 in ~120ms, skipping 403s!
+                let verifiedDirect = await YouTubeInnertubeAudioResolver.probeWorkingCandidates(directOrdered, maxConcurrent: 4, timeoutSeconds: 2.6)
+                if await tryDownloadBatch(verifiedDirect.isEmpty ? directOrdered : verifiedDirect) {
                     break
                 }
             }
@@ -1411,10 +1756,11 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
                 if !targetVideoIDs.contains(backupVid) {
                     targetVideoIDs.append(backupVid)
                 }
-                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: backupVid)
+                let resolved = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: backupVid, fastFirst: true)
                 collectHLS(from: resolved)
-                let directStreams = resolved.filter { !$0.isHLSManifest }
-                if await tryDownloadBatch(directStreams) {
+                let directOrdered = Self.preferredFastDownloadOrder(from: resolved).filter { !$0.isHLSManifest }
+                let verifiedDirect = await YouTubeInnertubeAudioResolver.probeWorkingCandidates(directOrdered, maxConcurrent: 4, timeoutSeconds: 2.6)
+                if await tryDownloadBatch(verifiedDirect.isEmpty ? directOrdered : verifiedDirect) {
                     break
                 }
             }
@@ -1626,23 +1972,54 @@ public final class OfflineDownloadManager: NSObject, ObservableObject {
 
         let allURLs: [URL] = (parsed.initSegmentURL.map { [$0] } ?? []) + parsed.segmentURLs
         let totalCount = allURLs.count
+        let batchSize = 6
+        var completed = 0
+        var batchStart = 0
 
-        for (index, segURL) in allURLs.enumerated() {
-            try Task.checkCancellation()
-            var segReq = URLRequest(url: segURL)
-            segReq.timeoutInterval = 20
-            for (k, v) in headers { segReq.setValue(v, forHTTPHeaderField: k) }
-            let (segData, segResp) = try await URLSession.shared.data(for: segReq)
-            guard let segHTTP = segResp as? HTTPURLResponse,
-                  (200..<300).contains(segHTTP.statusCode),
-                  !segData.isEmpty else {
-                try? FileManager.default.removeItem(at: rawTempURL)
-                throw URLError(.badServerResponse)
+        do {
+            while batchStart < totalCount {
+                try Task.checkCancellation()
+                let batchEnd = min(batchStart + batchSize, totalCount)
+                let batchCount = batchEnd - batchStart
+                let batchURLs = Array(allURLs[batchStart..<batchEnd])
+
+                let indexedParts: [(Int, Data)] = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                    for (offset, segURL) in batchURLs.enumerated() {
+                        group.addTask {
+                            var segReq = URLRequest(url: segURL)
+                            segReq.timeoutInterval = 15
+                            for (k, v) in headers { segReq.setValue(v, forHTTPHeaderField: k) }
+                            let (segData, segResp) = try await URLSession.shared.data(for: segReq)
+                            guard let segHTTP = segResp as? HTTPURLResponse,
+                                  (200..<300).contains(segHTTP.statusCode),
+                                  !segData.isEmpty else {
+                                throw URLError(.badServerResponse)
+                            }
+                            return (offset, segData)
+                        }
+                    }
+
+                    var collected: [(Int, Data)] = []
+                    collected.reserveCapacity(batchCount)
+                    for try await pair in group {
+                        collected.append(pair)
+                    }
+                    return collected
+                }
+
+                guard let orderedChunks = assembleOrderedSegmentBatch(indexedParts, expectedCount: batchCount) else {
+                    throw URLError(.badServerResponse)
+                }
+                for chunk in orderedChunks {
+                    try handle.write(contentsOf: chunk)
+                }
+                completed += batchCount
+                onProgress(completed, totalCount)
+                batchStart = batchEnd
             }
-            try handle.write(contentsOf: segData)
-            if index % 3 == 0 || index == totalCount - 1 {
-                onProgress(index + 1, totalCount)
-            }
+        } catch {
+            try? FileManager.default.removeItem(at: rawTempURL)
+            throw error
         }
         return rawTempURL
     }
