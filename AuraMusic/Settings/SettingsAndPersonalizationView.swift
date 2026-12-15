@@ -196,6 +196,30 @@ public struct SettingsAndPersonalizationView: View {
                         .font(.footnote.weight(.semibold))
                     }
                 }
+
+                // 6. About & Build Identity
+                Section {
+                    HStack {
+                        Text("Version")
+                        Spacer()
+                        Text("\(appShortVersion) (\(appBuildVersion))")
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Text("Bundle ID")
+                        Spacer()
+                        Text(appBundleIdentifier)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } header: {
+                    Text("About & Build")
+                } footer: {
+                    Text("Updates signed with the same Bundle ID and Apple Developer Team automatically keep your library, playlists, settings, custom lyrics, trim points, and downloads.")
+                }
             }
             .navigationTitle("Settings")
             .scrollDismissesKeyboard(.interactively)
@@ -225,11 +249,23 @@ public struct SettingsAndPersonalizationView: View {
                     defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
                     if let data = try? Data(contentsOf: fileURL) {
                         try? persistence.importBackupJSONData(data)
-                        statusBanner = "Personal library and playlists restored."
+                        statusBanner = "Personal library, playlists, trim points, and lyrics restored."
                     }
                 }
             }
         }
+    }
+
+    private var appShortVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    }
+
+    private var appBuildVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+    }
+
+    private var appBundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? "com.personal.auramusic.player"
     }
 }
 

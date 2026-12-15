@@ -71,7 +71,17 @@ public final class PersistedTrackEntity {
 
     public func toUniversalTrack() -> UniversalTrack {
         let provider = MusicProviderType(rawValue: providerRaw) ?? .audius
-        let resolvedArtworkURL = artworkURLString.flatMap { PersistenceController.resolveLiveCustomCoverURL(from: $0) ?? URL(string: $0) }
+        let resolvedArtworkURL = artworkURLString.flatMap {
+            PersistenceController.resolveLiveSandboxFileURL(from: $0) ?? URL(string: $0)
+        }
+        let resolvedStreamURL: URL?
+        if provider == .localFile {
+            resolvedStreamURL = localFileRelativePath.flatMap(PersistenceController.resolveLiveSandboxFileURL(from:))
+                ?? streamURLString.flatMap { PersistenceController.resolveLiveSandboxFileURL(from: $0) ?? URL(string: $0) }
+        } else {
+            resolvedStreamURL = streamURLString.flatMap { PersistenceController.resolveLiveSandboxFileURL(from: $0) ?? URL(string: $0) }
+                ?? localFileRelativePath.flatMap(PersistenceController.resolveLiveSandboxFileURL(from:))
+        }
         return UniversalTrack(
             id: trackID,
             provider: provider,
@@ -83,7 +93,7 @@ public final class PersistedTrackEntity {
             duration: duration,
             isrc: isrc,
             genre: genre,
-            streamURL: streamURLString.flatMap(URL.init(string:)),
+            streamURL: resolvedStreamURL,
             previewURL: previewURLString.flatMap(URL.init(string:)),
             externalDeepLink: externalDeepLinkString.flatMap(URL.init(string:)),
             localFileRelativePath: localFileRelativePath,
@@ -239,12 +249,46 @@ public struct LibraryBackupPayload: Codable {
         public var addedAt: Date
     }
 
+    public struct LyricsRecord: Codable, Equatable {
+        public var cacheKey: String
+        public var trackTitle: String
+        public var artistName: String
+        public var syncedLRC: String?
+        public var plainLyrics: String?
+        public var languageCode: String?
+        public var translatedLinesJSON: Data?
+        public var cachedAt: Date
+
+        public init(
+            cacheKey: String,
+            trackTitle: String,
+            artistName: String,
+            syncedLRC: String?,
+            plainLyrics: String?,
+            languageCode: String?,
+            translatedLinesJSON: Data? = nil,
+            cachedAt: Date = .now
+        ) {
+            self.cacheKey = cacheKey
+            self.trackTitle = trackTitle
+            self.artistName = artistName
+            self.syncedLRC = syncedLRC
+            self.plainLyrics = plainLyrics
+            self.languageCode = languageCode
+            self.translatedLinesJSON = translatedLinesJSON
+            self.cachedAt = cachedAt
+        }
+    }
+
     public var exportedAt: Date
     public var appVersion: String
     public var tracks: [TrackRecord]
     public var playlists: [PlaylistRecord]
     public var favoriteAlbumIDs: [String]
     public var searchHistory: [String]
+    public var trimRanges: [String: TrackTrimRange]?
+    public var cachedLyrics: [LyricsRecord]?
+    public var preferredLyricsModes: [String: String]?
 }
 
 // MARK: - Persistence Controller
@@ -261,10 +305,11 @@ public final class PersistenceController: ObservableObject {
     @Published public var searchHistory: [String] = []
     @Published public private(set) var trimRangesRevision: Int = 0
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let favoriteAlbumsKey = "aura.favoriteAlbums.v1"
     private let searchHistoryKey = "aura.searchHistory.v1"
     private let trackTrimRangesKey = "aura.trackTrimRanges.v1"
+    private let preferredLyricsModeKey = "AuraMusic.PreferredLyricsModeByTrackKey"
     private var trimRangeCache: [String: TrackTrimRange] = [:]
 
     // O(1) in-memory lookup caches rebuilt once per reloadAll() to eliminate O(N) SwiftData scans inside ScrollView cells
@@ -275,26 +320,70 @@ public final class PersistenceController: ObservableObject {
     private var customArtworkFlagTrackIDs: Set<String> = []
     private var customArtworkFlagProviderTrackIDs: Set<String> = []
 
-    /// Resolves any persisted custom cover path against the CURRENT app sandbox Documents directory
-    /// so custom song photos survive Sideloadly updates and iOS container UUID relocations!
-    nonisolated public static func resolveLiveCustomCoverURL(from stored: String) -> URL? {
-        let marker = "AuraLocalFiles/CustomCovers/"
-        guard let range = stored.range(of: marker) else { return nil }
-        let fileName = String(stored[range.upperBound...]).removingPercentEncoding ?? String(stored[range.upperBound...])
-        guard !fileName.isEmpty, !fileName.contains("..") else { return nil }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let liveURL = docs.appendingPathComponent(marker).appendingPathComponent(fileName)
-        return FileManager.default.fileExists(atPath: liveURL.path) ? liveURL : nil
+    private nonisolated static let sandboxMarkers = ["AuraLocalFiles/", "AuraDownloads/"]
+
+    /// Converts a local sandbox `file://` URL inside `AuraLocalFiles/` or `AuraDownloads/` into a
+    /// container-independent relative path so stored paths survive iOS app updates and container UUID changes.
+    nonisolated public static func portableSandboxPath(from url: URL) -> String {
+        guard url.isFileURL else { return url.absoluteString }
+        let path = url.path
+        for marker in sandboxMarkers {
+            if let range = path.range(of: marker) {
+                let suffix = String(path[range.upperBound...])
+                if !suffix.isEmpty && !suffix.contains("..") && !suffix.hasPrefix("/") {
+                    return marker + suffix
+                }
+            }
+        }
+        return url.absoluteString
     }
 
-    public init(inMemory: Bool = false) {
+    /// Resolves any persisted sandbox path (relative or legacy absolute `file://` URL with an old container UUID)
+    /// inside `AuraLocalFiles/` or `AuraDownloads/` against the CURRENT app sandbox `Documents` directory.
+    nonisolated public static func resolveLiveSandboxFileURL(from stored: String) -> URL? {
+        let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return nil
+        }
+        for marker in sandboxMarkers {
+            guard let range = trimmed.range(of: marker) else { continue }
+            let rawSuffix = String(trimmed[range.upperBound...])
+            let decodedSuffix = rawSuffix.removingPercentEncoding ?? rawSuffix
+            guard !decodedSuffix.isEmpty,
+                  !decodedSuffix.contains(".."),
+                  !decodedSuffix.hasPrefix("/") else {
+                return nil
+            }
+            guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                return nil
+            }
+            let baseDir = docs.appendingPathComponent(marker, isDirectory: true).standardizedFileURL
+            let liveURL = baseDir.appendingPathComponent(decodedSuffix).standardizedFileURL
+            guard liveURL.path.hasPrefix(baseDir.path + "/") else { return nil }
+            return FileManager.default.fileExists(atPath: liveURL.path) ? liveURL : nil
+        }
+        return nil
+    }
+
+    /// Resolves any persisted custom cover path against the CURRENT app sandbox Documents directory
+    /// so custom song photos survive app updates and iOS container UUID relocations.
+    nonisolated public static func resolveLiveCustomCoverURL(from stored: String) -> URL? {
+        guard stored.contains("AuraLocalFiles/CustomCovers/") else { return nil }
+        return resolveLiveSandboxFileURL(from: stored)
+    }
+
+    public init(inMemory: Bool = false, userDefaults: UserDefaults = .standard) {
+        self.defaults = userDefaults
         let schema = Schema([
             PersistedTrackEntity.self,
             PersistedPlaylistEntity.self,
             PersistedListeningHistoryEntity.self,
             PersistedCachedLyricsEntity.self
         ])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: inMemory)
+        let config = inMemory
+            ? ModelConfiguration("AuraMusicInMemory-\(UUID().uuidString)", schema: schema, isStoredInMemoryOnly: true)
+            : ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {
             self.container = try ModelContainer(for: schema, configurations: [config])
         } catch {
@@ -338,17 +427,22 @@ public final class PersistenceController: ObservableObject {
                 favs.insert(entity.trackID)
             }
             if let artStr = entity.artworkURLString {
-                if artStr.hasPrefix("file://") || artStr.contains("AuraLocalFiles/CustomCovers/") {
-                    let resolved = Self.resolveLiveCustomCoverURL(from: artStr) ?? URL(string: artStr)
+                let isCustomCover = artStr.contains("AuraLocalFiles/CustomCovers/")
+                let isKnownSandbox = artStr.contains("AuraLocalFiles/") || artStr.contains("AuraDownloads/")
+                if artStr.hasPrefix("file://") || isKnownSandbox {
+                    let resolved = Self.resolveLiveSandboxFileURL(from: artStr)
+                        ?? (artStr.hasPrefix("file://") ? URL(string: artStr) : nil)
                     if let url = resolved, FileManager.default.fileExists(atPath: url.path) {
                         allArtworkURLs[entity.trackID] = url
-                        customURLs[entity.trackID] = url
-                        if !entity.providerTrackID.isEmpty {
-                            customByProviderID[entity.providerTrackID] = url
-                        }
-                        customFlags.insert(entity.trackID)
-                        if !entity.providerTrackID.isEmpty {
-                            customProviderFlags.insert(entity.providerTrackID)
+                        if isCustomCover || (artStr.hasPrefix("file://") && !isKnownSandbox) {
+                            customURLs[entity.trackID] = url
+                            if !entity.providerTrackID.isEmpty {
+                                customByProviderID[entity.providerTrackID] = url
+                            }
+                            customFlags.insert(entity.trackID)
+                            if !entity.providerTrackID.isEmpty {
+                                customProviderFlags.insert(entity.providerTrackID)
+                            }
                         }
                     }
                 } else if let remoteURL = URL(string: artStr) {
@@ -477,10 +571,9 @@ public final class PersistenceController: ObservableObject {
             .replacingOccurrences(of: ":", with: "_")
             .replacingOccurrences(of: "/", with: "_")
 
-        // Invalidate & delete any previous custom cover file for this track
+        // Invalidate & delete any previous custom cover file for this track (without removing imported album artwork)
         if let prevArt = entity.artworkURLString,
-           let prevLive = Self.resolveLiveCustomCoverURL(from: prevArt) ?? URL(string: prevArt),
-           prevLive.isFileURL {
+           let prevLive = Self.resolveLiveCustomCoverURL(from: prevArt) {
             ArtworkCacheManager.shared.invalidate(url: prevLive)
             try? FileManager.default.removeItem(at: prevLive)
         }
@@ -523,7 +616,7 @@ public final class PersistenceController: ObservableObject {
             entity.customArtworkData = nil
             try? context.save()
             reloadAll()
-            return entity.artworkURLString.flatMap(URL.init(string:))
+            return entity.artworkURLString.flatMap { Self.resolveLiveSandboxFileURL(from: $0) ?? URL(string: $0) }
         }
     }
 
@@ -657,13 +750,36 @@ public final class PersistenceController: ObservableObject {
             )
         }
 
+        let lyricsDescriptor = FetchDescriptor<PersistedCachedLyricsEntity>(
+            sortBy: [SortDescriptor(\.cacheKey, order: .forward)]
+        )
+        let lyricsRecords = ((try? context.fetch(lyricsDescriptor)) ?? []).map { entry in
+            LibraryBackupPayload.LyricsRecord(
+                cacheKey: entry.cacheKey,
+                trackTitle: entry.trackTitle,
+                artistName: entry.artistName,
+                syncedLRC: entry.syncedLRC,
+                plainLyrics: entry.plainLyrics,
+                languageCode: entry.languageCode,
+                translatedLinesJSON: entry.translatedLinesJSON,
+                cachedAt: entry.cachedAt
+            )
+        }
+
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        let preferredModes = (defaults.dictionary(forKey: preferredLyricsModeKey) as? [String: String]) ?? [:]
+
         let payload = LibraryBackupPayload(
             exportedAt: .now,
-            appVersion: "1.0.0",
+            appVersion: "\(shortVersion) (\(buildVersion))",
             tracks: trackRecords,
             playlists: playlistRecords,
             favoriteAlbumIDs: Array(favoriteAlbumIDs),
-            searchHistory: searchHistory
+            searchHistory: searchHistory,
+            trimRanges: trimRangeCache,
+            cachedLyrics: lyricsRecords,
+            preferredLyricsModes: preferredModes
         )
 
         let encoder = JSONEncoder()
@@ -678,7 +794,7 @@ public final class PersistenceController: ObservableObject {
         let payload = try decoder.decode(LibraryBackupPayload.self, from: data)
 
         for record in payload.tracks {
-            let entity = upsertTrack(record.track, addToLibrary: record.isInLibrary, markFavorite: record.isFavorite)
+            let entity = upsertTrack(record.track, addToLibrary: record.isInLibrary, markFavorite: record.isFavorite, reload: false)
             entity.playCount = max(entity.playCount, record.playCount)
             entity.lastPlayedAt = record.lastPlayedAt ?? entity.lastPlayedAt
         }
@@ -708,6 +824,56 @@ public final class PersistenceController: ObservableObject {
                 entity.smartRules = plRecord.smartRules
                 context.insert(entity)
             }
+        }
+
+        if let importedLyrics = payload.cachedLyrics {
+            for lyric in importedLyrics {
+                let key = lyric.cacheKey
+                let descriptor = FetchDescriptor<PersistedCachedLyricsEntity>(
+                    predicate: #Predicate { $0.cacheKey == key }
+                )
+                if let existing = try? context.fetch(descriptor).first {
+                    if key.hasPrefix("custom::") || lyric.cachedAt >= existing.cachedAt {
+                        existing.trackTitle = lyric.trackTitle
+                        existing.artistName = lyric.artistName
+                        existing.syncedLRC = lyric.syncedLRC
+                        existing.plainLyrics = lyric.plainLyrics
+                        existing.languageCode = lyric.languageCode
+                        existing.translatedLinesJSON = lyric.translatedLinesJSON
+                        existing.cachedAt = lyric.cachedAt
+                    }
+                } else {
+                    let entity = PersistedCachedLyricsEntity(
+                        cacheKey: lyric.cacheKey,
+                        trackTitle: lyric.trackTitle,
+                        artistName: lyric.artistName,
+                        syncedLRC: lyric.syncedLRC,
+                        plainLyrics: lyric.plainLyrics,
+                        languageCode: lyric.languageCode,
+                        translatedLinesJSON: lyric.translatedLinesJSON,
+                        cachedAt: lyric.cachedAt
+                    )
+                    context.insert(entity)
+                }
+            }
+        }
+
+        if let importedTrims = payload.trimRanges, !importedTrims.isEmpty {
+            for (key, range) in importedTrims {
+                trimRangeCache[key] = range
+            }
+            if let encoded = try? JSONEncoder().encode(trimRangeCache) {
+                defaults.set(encoded, forKey: trackTrimRangesKey)
+            }
+            trimRangesRevision += 1
+        }
+
+        if let importedModes = payload.preferredLyricsModes, !importedModes.isEmpty {
+            var mergedModes = (defaults.dictionary(forKey: preferredLyricsModeKey) as? [String: String]) ?? [:]
+            for (key, mode) in importedModes {
+                mergedModes[key] = mode
+            }
+            defaults.set(mergedModes, forKey: preferredLyricsModeKey)
         }
 
         favoriteAlbumIDs.formUnion(payload.favoriteAlbumIDs)

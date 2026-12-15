@@ -179,11 +179,31 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
 
     // MARK: - Audio Enhancement Settings
 
-    @Published public var crossfadeSeconds: Double = 3.0
-    @Published public var isGaplessEnabled: Bool = true
-    @Published public var equalizerPreset: EqualizerPreset = .flat
-    @Published public var customEQBands: [Float] = [0, 0, 0, 0, 0, 0]
-    @Published public var streamingQuality: AudioStreamingQuality = .highQuality
+    internal enum SettingsDefaultsKey {
+        static let crossfadeSeconds = "aura.player.crossfadeSeconds.v1"
+        static let isGaplessEnabled = "aura.player.isGaplessEnabled.v1"
+        static let equalizerPreset = "aura.player.equalizerPreset.v1"
+        static let customEQBands = "aura.player.customEQBands.v1"
+        static let streamingQuality = "aura.player.streamingQuality.v1"
+    }
+
+    private var isRestoringAudioSettings: Bool = false
+
+    @Published public var crossfadeSeconds: Double = 3.0 {
+        didSet { persistAudioSettingsIfReady() }
+    }
+    @Published public var isGaplessEnabled: Bool = true {
+        didSet { persistAudioSettingsIfReady() }
+    }
+    @Published public var equalizerPreset: EqualizerPreset = .flat {
+        didSet { persistAudioSettingsIfReady() }
+    }
+    @Published public var customEQBands: [Float] = [0, 0, 0, 0, 0, 0] {
+        didSet { persistAudioSettingsIfReady() }
+    }
+    @Published public var streamingQuality: AudioStreamingQuality = .highQuality {
+        didSet { persistAudioSettingsIfReady() }
+    }
     @Published public private(set) var sleepTimerRemainingSeconds: Int? = nil
 
     public enum ExpandedOverlayTab: String, CaseIterable {
@@ -246,6 +266,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     }
 
     private init() {
+        restoreAudioSettings(from: .standard)
         primaryPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         primaryPlayer.preventsDisplaySleepDuringVideoPlayback = false
         configureAudioSession(mixWithWebKit: false)
@@ -260,6 +281,46 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         configureRemoteCommandCenter()
         configureAudioNotifications()
         attachPeriodicTimeObserver()
+    }
+
+    internal func restoreAudioSettings(from defaults: UserDefaults = .standard) {
+        isRestoringAudioSettings = true
+        defer { isRestoringAudioSettings = false }
+
+        if let savedCrossfade = defaults.object(forKey: SettingsDefaultsKey.crossfadeSeconds) as? NSNumber {
+            let value = savedCrossfade.doubleValue
+            if value.isFinite {
+                self.crossfadeSeconds = max(0, min(12, value))
+            }
+        }
+        if let savedGapless = defaults.object(forKey: SettingsDefaultsKey.isGaplessEnabled) as? Bool {
+            self.isGaplessEnabled = savedGapless
+        }
+        if let rawPreset = defaults.string(forKey: SettingsDefaultsKey.equalizerPreset),
+           let preset = EqualizerPreset(rawValue: rawPreset) {
+            self.equalizerPreset = preset
+        }
+        if let savedBands = defaults.array(forKey: SettingsDefaultsKey.customEQBands) as? [NSNumber],
+           savedBands.count == 6 {
+            self.customEQBands = savedBands.map { max(-12, min(12, $0.floatValue)) }
+        }
+        if let rawQuality = defaults.string(forKey: SettingsDefaultsKey.streamingQuality),
+           let quality = AudioStreamingQuality(rawValue: rawQuality) {
+            self.streamingQuality = quality
+        }
+    }
+
+    internal func persistAudioSettings(to defaults: UserDefaults = .standard) {
+        defaults.set(crossfadeSeconds, forKey: SettingsDefaultsKey.crossfadeSeconds)
+        defaults.set(isGaplessEnabled, forKey: SettingsDefaultsKey.isGaplessEnabled)
+        defaults.set(equalizerPreset.rawValue, forKey: SettingsDefaultsKey.equalizerPreset)
+        defaults.set(customEQBands.map { Double($0) }, forKey: SettingsDefaultsKey.customEQBands)
+        defaults.set(streamingQuality.rawValue, forKey: SettingsDefaultsKey.streamingQuality)
+    }
+
+    private func persistAudioSettingsIfReady() {
+        guard !isRestoringAudioSettings else { return }
+        persistAudioSettings(to: .standard)
     }
 
     /// Disables any embedded video tracks on a progressive MP4 `AVPlayerItem` so iOS SpringBoard & MediaRemote

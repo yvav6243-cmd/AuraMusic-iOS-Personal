@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import MediaPlayer
 import QuartzCore
+import SwiftData
 import SwiftUI
 import UIKit
 import WebKit
@@ -4135,5 +4136,269 @@ final class AuraMusicCoreTests: XCTestCase {
         // Incomplete or corrupt batch MUST return nil rather than writing corrupted audio
         XCTAssertNil(OfflineDownloadManager.assembleOrderedSegmentBatch([(0, Data([0x01])), (2, Data([0x03]))], expectedCount: 3))
         XCTAssertNil(OfflineDownloadManager.assembleOrderedSegmentBatch([(0, Data())], expectedCount: 1))
+    }
+
+    // MARK: - Signed Distribution & Update Data-Preservation Tests
+
+    @MainActor
+    func testPlaybackSettingsAndEnabledProvidersPersistInUserDefaults() throws {
+        let engine = UniversalAudioPlayerEngine.shared
+        let credentials = ProviderCredentialsStore.shared
+        let standard = UserDefaults.standard
+        let allKeys = [
+            UniversalAudioPlayerEngine.SettingsDefaultsKey.crossfadeSeconds,
+            UniversalAudioPlayerEngine.SettingsDefaultsKey.isGaplessEnabled,
+            UniversalAudioPlayerEngine.SettingsDefaultsKey.equalizerPreset,
+            UniversalAudioPlayerEngine.SettingsDefaultsKey.customEQBands,
+            UniversalAudioPlayerEngine.SettingsDefaultsKey.streamingQuality,
+            ProviderCredentialsStore.enabledProvidersDefaultsKey
+        ]
+        let savedStandard: [String: Any?] = Dictionary(uniqueKeysWithValues: allKeys.map { ($0, standard.object(forKey: $0)) })
+        let origCrossfade = engine.crossfadeSeconds
+        let origGapless = engine.isGaplessEnabled
+        let origPreset = engine.equalizerPreset
+        let origBands = engine.customEQBands
+        let origQuality = engine.streamingQuality
+        let origProviders = credentials.enabledProviders
+
+        let suiteName = "AuraMusic.SettingsPersistenceTest.\(UUID().uuidString)"
+        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        suite.removePersistentDomain(forName: suiteName)
+
+        defer {
+            engine.crossfadeSeconds = origCrossfade
+            engine.isGaplessEnabled = origGapless
+            engine.equalizerPreset = origPreset
+            engine.customEQBands = origBands
+            engine.streamingQuality = origQuality
+            credentials.enabledProviders = origProviders
+            credentials.refreshActiveProviderPriority()
+            for (key, value) in savedStandard {
+                if let value {
+                    standard.set(value, forKey: key)
+                } else {
+                    standard.removeObject(forKey: key)
+                }
+            }
+            suite.removePersistentDomain(forName: suiteName)
+        }
+
+        // 1. Mutating published settings must automatically write through to UserDefaults.standard
+        engine.crossfadeSeconds = 7.0
+        engine.isGaplessEnabled = false
+        engine.equalizerPreset = .bassBooster
+        engine.customEQBands = [4.0, 2.0, -1.0, 0.0, 3.0, 5.0]
+        engine.streamingQuality = .lossless
+        credentials.setProvider(.soundCloud, enabled: false)
+
+        XCTAssertEqual((standard.object(forKey: UniversalAudioPlayerEngine.SettingsDefaultsKey.crossfadeSeconds) as? NSNumber)?.doubleValue ?? -1, 7.0, accuracy: 0.001)
+        XCTAssertEqual(standard.object(forKey: UniversalAudioPlayerEngine.SettingsDefaultsKey.isGaplessEnabled) as? Bool, false)
+        XCTAssertEqual(standard.string(forKey: UniversalAudioPlayerEngine.SettingsDefaultsKey.equalizerPreset), EqualizerPreset.bassBooster.rawValue)
+        XCTAssertEqual(standard.string(forKey: UniversalAudioPlayerEngine.SettingsDefaultsKey.streamingQuality), AudioStreamingQuality.lossless.rawValue)
+        let savedProviderRaws = Set(standard.stringArray(forKey: ProviderCredentialsStore.enabledProvidersDefaultsKey) ?? [])
+        XCTAssertFalse(savedProviderRaws.contains(MusicProviderType.soundCloud.rawValue))
+
+        // 2. Round-trip persist + restore using an isolated suite simulates cold launch after an app update
+        engine.persistAudioSettings(to: suite)
+        credentials.persistEnabledProviders(to: suite)
+
+        engine.crossfadeSeconds = 0.0
+        engine.isGaplessEnabled = true
+        engine.equalizerPreset = .flat
+        engine.customEQBands = [0, 0, 0, 0, 0, 0]
+        engine.streamingQuality = .dataSaver
+        credentials.setProvider(.soundCloud, enabled: true)
+
+        engine.restoreAudioSettings(from: suite)
+        credentials.restoreEnabledProviders(from: suite)
+
+        XCTAssertEqual(engine.crossfadeSeconds, 7.0, accuracy: 0.001)
+        XCTAssertFalse(engine.isGaplessEnabled)
+        XCTAssertEqual(engine.equalizerPreset, .bassBooster)
+        XCTAssertEqual(engine.customEQBands, [4.0, 2.0, -1.0, 0.0, 3.0, 5.0])
+        XCTAssertEqual(engine.streamingQuality, .lossless)
+        XCTAssertFalse(credentials.isProviderEnabled(.soundCloud))
+    }
+
+    @MainActor
+    func testResolveLiveSandboxFileURLRecoversLocalFilesAndDownloadsAfterContainerUUIDChange() throws {
+        let fm = FileManager.default
+        let docs = try XCTUnwrap(fm.urls(for: .documentDirectory, in: .userDomainMask).first)
+        let localDir = docs.appendingPathComponent("AuraLocalFiles", isDirectory: true)
+        let coversDir = localDir.appendingPathComponent("CustomCovers", isDirectory: true)
+        let downloadsDir = docs.appendingPathComponent("AuraDownloads", isDirectory: true)
+        try fm.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let token = UUID().uuidString
+        let localAudio = localDir.appendingPathComponent("Imported Song \(token).mp3")
+        let localCover = localDir.appendingPathComponent("Imported Song \(token)_cover.jpg")
+        let customCover = coversDir.appendingPathComponent("custom_\(token).jpg")
+        let downloadFile = downloadsDir.appendingPathComponent("offline_\(token).m4a")
+        for url in [localAudio, localCover, customCover, downloadFile] {
+            try Data([0x01, 0x02, 0x03]).write(to: url, options: .atomic)
+        }
+        defer {
+            for url in [localAudio, localCover, customCover, downloadFile] {
+                try? fm.removeItem(at: url)
+            }
+        }
+
+        let oldPrefix = "file:///var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Documents/"
+        let encodedAudio = "Imported%20Song%20\(token).mp3"
+        let encodedCover = "Imported%20Song%20\(token)_cover.jpg"
+
+        XCTAssertEqual(
+            PersistenceController.resolveLiveSandboxFileURL(from: oldPrefix + "AuraLocalFiles/" + encodedAudio)?.standardizedFileURL,
+            localAudio.standardizedFileURL
+        )
+        XCTAssertEqual(
+            PersistenceController.resolveLiveSandboxFileURL(from: "AuraLocalFiles/Imported Song \(token)_cover.jpg")?.standardizedFileURL,
+            localCover.standardizedFileURL
+        )
+        XCTAssertEqual(
+            PersistenceController.resolveLiveSandboxFileURL(from: oldPrefix + "AuraDownloads/offline_\(token).m4a")?.standardizedFileURL,
+            downloadFile.standardizedFileURL
+        )
+        XCTAssertEqual(
+            PersistenceController.resolveLiveCustomCoverURL(from: oldPrefix + "AuraLocalFiles/CustomCovers/custom_\(token).jpg")?.standardizedFileURL,
+            customCover.standardizedFileURL
+        )
+        XCTAssertNil(
+            PersistenceController.resolveLiveCustomCoverURL(from: "AuraLocalFiles/Imported Song \(token)_cover.jpg"),
+            "Imported album cover must not be misclassified as a user-selected custom photo"
+        )
+        XCTAssertNil(PersistenceController.resolveLiveSandboxFileURL(from: "AuraLocalFiles/../escape.txt"))
+        XCTAssertNil(PersistenceController.resolveLiveSandboxFileURL(from: "AuraLocalFiles/%2e%2e/escape.txt"))
+        XCTAssertNil(PersistenceController.resolveLiveSandboxFileURL(from: "https://example.com/AuraLocalFiles/" + encodedAudio))
+        XCTAssertEqual(PersistenceController.portableSandboxPath(from: localCover), "AuraLocalFiles/Imported Song \(token)_cover.jpg")
+
+        let entity = PersistedTrackEntity(
+            trackID: "localFile:\(token)",
+            providerRaw: MusicProviderType.localFile.rawValue,
+            providerTrackID: localAudio.lastPathComponent,
+            title: "Imported Song",
+            artist: "Local Artist",
+            album: "Imported",
+            artworkURLString: oldPrefix + "AuraLocalFiles/" + encodedCover,
+            streamURLString: oldPrefix + "AuraLocalFiles/" + encodedAudio,
+            localFileRelativePath: "AuraLocalFiles/Imported Song \(token).mp3"
+        )
+        let resolvedTrack = entity.toUniversalTrack()
+        XCTAssertEqual(resolvedTrack.artworkURL?.standardizedFileURL, localCover.standardizedFileURL)
+        XCTAssertEqual(resolvedTrack.streamURL?.standardizedFileURL, localAudio.standardizedFileURL)
+    }
+
+    @MainActor
+    func testLibraryBackupExportAndImportPreservesTrimRangesCustomLyricsAndLegacyPayloads() throws {
+        let srcSuiteName = "AuraMusic.BackupSrc.\(UUID().uuidString)"
+        let dstSuiteName = "AuraMusic.BackupDst.\(UUID().uuidString)"
+        let srcSuite = try XCTUnwrap(UserDefaults(suiteName: srcSuiteName))
+        let dstSuite = try XCTUnwrap(UserDefaults(suiteName: dstSuiteName))
+        srcSuite.removePersistentDomain(forName: srcSuiteName)
+        dstSuite.removePersistentDomain(forName: dstSuiteName)
+        defer {
+            srcSuite.removePersistentDomain(forName: srcSuiteName)
+            dstSuite.removePersistentDomain(forName: dstSuiteName)
+        }
+
+        let source = PersistenceController(inMemory: true, userDefaults: srcSuite)
+        let destination = PersistenceController(inMemory: true, userDefaults: dstSuite)
+
+        let track = UniversalTrack(
+            provider: .youtubeMusic,
+            providerTrackID: "BACKUP_MIGRATE_01",
+            title: "Migration Song",
+            artist: "Migration Artist",
+            album: "Migration Album",
+            duration: 210.0,
+            isStreamable: true
+        )
+        source.upsertTrack(track, addToLibrary: true, markFavorite: true)
+        let trim = TrackTrimRange(startSeconds: 12.0, endSeconds: 140.0)
+        source.setTrimRange(trim, for: track)
+
+        let stdKey = LyricsService.lyricsCacheKey(for: track)
+        let customKey = LyricsService.customLyricsCacheKey(for: track)
+        source.context.insert(
+            PersistedCachedLyricsEntity(
+                cacheKey: customKey,
+                trackTitle: track.title,
+                artistName: track.artist,
+                syncedLRC: "[00:12.00]Hello migration",
+                plainLyrics: "Hello migration",
+                languageCode: "en"
+            )
+        )
+        srcSuite.set([stdKey: "custom"], forKey: "AuraMusic.PreferredLyricsModeByTrackKey")
+        try source.context.save()
+        source.reloadAll()
+
+        let exportedData = try source.exportBackupJSONData()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedPayload = try decoder.decode(LibraryBackupPayload.self, from: exportedData)
+        XCTAssertTrue(decodedPayload.appVersion.contains("("), "Backup appVersion should include both marketing version and build number")
+        XCTAssertEqual(decodedPayload.cachedLyrics?.contains(where: { $0.cacheKey == customKey }), true)
+        XCTAssertEqual(decodedPayload.preferredLyricsModes?[stdKey], "custom")
+
+        try destination.importBackupJSONData(exportedData)
+        XCTAssertTrue(destination.isTrackFavorite(track.id))
+        XCTAssertEqual(destination.trimRange(for: track), trim.normalized(for: track.duration))
+
+        let lyricsDesc = FetchDescriptor<PersistedCachedLyricsEntity>(
+            predicate: #Predicate { $0.cacheKey == customKey }
+        )
+        let restoredLyrics = try destination.context.fetch(lyricsDesc).first
+        XCTAssertEqual(restoredLyrics?.syncedLRC, "[00:12.00]Hello migration")
+        let restoredModes = dstSuite.dictionary(forKey: "AuraMusic.PreferredLyricsModeByTrackKey") as? [String: String]
+        XCTAssertEqual(restoredModes?[stdKey], "custom")
+
+        // Backwards compatibility: older backup JSON without trimRanges/cachedLyrics/preferredLyricsModes must still import
+        let legacyJSON = """
+        {
+          "appVersion": "1.0.0",
+          "exportedAt": "2026-01-01T00:00:00Z",
+          "favoriteAlbumIDs": ["album-legacy-1"],
+          "playlists": [],
+          "searchHistory": ["legacy query"],
+          "tracks": []
+        }
+        """
+        try destination.importBackupJSONData(Data(legacyJSON.utf8))
+        XCTAssertTrue(destination.favoriteAlbumIDs.contains("album-legacy-1"))
+    }
+
+    func testBundleInfoPlistAndPrivacyManifestAreReadyForSignedDistribution() throws {
+        let appBundle = Bundle.main
+        let shortVersion = try XCTUnwrap(appBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+        XCTAssertFalse(shortVersion.isEmpty)
+
+        let buildString = try XCTUnwrap(appBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+        XCTAssertNotNil(Int(buildString), "CFBundleVersion must be numeric for monotonic OTA/TestFlight builds (got \(buildString))")
+
+        XCTAssertEqual(
+            appBundle.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption") as? Bool,
+            false,
+            "ITSAppUsesNonExemptEncryption must be false for automatic TestFlight processing"
+        )
+
+        let bgModes = try XCTUnwrap(appBundle.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])
+        XCTAssertTrue(bgModes.contains("audio"))
+        XCTAssertFalse(bgModes.contains("fetch"))
+        XCTAssertFalse(bgModes.contains("processing"))
+
+        let privacyURL = try XCTUnwrap(
+            appBundle.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"),
+            "PrivacyInfo.xcprivacy must be bundled inside AuraMusic.app"
+        )
+        let privacyData = try Data(contentsOf: privacyURL)
+        let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: privacyData, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
+        let apiTypes = try XCTUnwrap(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let categories = Set(apiTypes.compactMap { $0["NSPrivacyAccessedAPIType"] as? String })
+        XCTAssertTrue(categories.contains("NSPrivacyAccessedAPICategoryUserDefaults"))
+        XCTAssertTrue(categories.contains("NSPrivacyAccessedAPICategoryFileTimestamp"))
+        XCTAssertTrue(categories.contains("NSPrivacyAccessedAPICategoryDiskSpace"))
     }
 }

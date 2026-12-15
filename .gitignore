@@ -1,0 +1,22 @@
+# Apple Code Signing Secrets — NEVER commit to Git!
+signing-output/
+*.p12
+*.cer
+*.pem
+*.key
+*.p8
+*.mobileprovision
+*.certSigningRequest
+*.base64.txt
+
+# Build artifacts & local archives
+build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+
+# macOS / Xcode user state
+.DS_Store
+*.xcuserdatad
+*.xcuserstate

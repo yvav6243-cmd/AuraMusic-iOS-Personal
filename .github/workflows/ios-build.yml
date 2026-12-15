@@ -1,14 +1,49 @@
-name: Build iOS IPA for Windows Sideloading
+name: Build, Sign & Distribute AuraMusic iOS
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      distribution_mode:
+        description: "Distribution mode (auto uses Ad Hoc if secrets are set, else TestFlight, else unsigned)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - ad-hoc
+          - testflight
+          - unsigned
+      marketing_version:
+        description: "Optional version override (e.g. 1.1.0); leave blank to keep project.yml"
+        required: false
+        default: ""
+        type: string
+  # Optional: Uncomment if you use TestFlight and want an automatic build refresh every 60 days
+  # so internal TestFlight builds (90-day Apple limit) never expire:
+  # schedule:
+  #   - cron: "0 6 1 */2 *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "auramusic-ios-${{ github.ref }}"
+  cancel-in-progress: false
 
 jobs:
   build-unsigned-ipa:
     name: Build AuraMusic.ipa on macOS 15 (Xcode 16)
     runs-on: macos-15-intel
+    outputs:
+      signing_mode: ${{ steps.resolve-mode.outputs.mode }}
+      bundle_id: ${{ steps.resolve-mode.outputs.bundle_id }}
+      marketing_version: ${{ steps.resolve-mode.outputs.marketing_version }}
+      build_number: ${{ steps.resolve-mode.outputs.build_number }}
+      ota_url: ${{ steps.ota.outputs.ota_url }}
 
     steps:
       - name: Checkout Repository
@@ -17,10 +52,80 @@ jobs:
       - name: Select Xcode 16
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
+      - name: Resolve Distribution Mode & Version
+        id: resolve-mode
+        env:
+          REQUESTED_MODE: ${{ github.event.inputs.distribution_mode || 'auto' }}
+          VAR_BUNDLE_ID: ${{ vars.IOS_BUNDLE_IDENTIFIER }}
+          SEC_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_IDENTIFIER }}
+          HAS_TEAM: ${{ secrets.APPLE_TEAM_ID != '' }}
+          HAS_P12: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 != '' }}
+          HAS_P12_PWD: ${{ secrets.APPLE_DIST_CERT_PASSWORD != '' }}
+          HAS_ADHOC_PROFILE: ${{ secrets.APPLE_ADHOC_PROFILE_BASE64 != '' }}
+          HAS_APPSTORE_PROFILE: ${{ secrets.APPLE_APPSTORE_PROFILE_BASE64 != '' }}
+          HAS_ASC_KEY: ${{ secrets.ASC_API_KEY_ID != '' && secrets.ASC_API_ISSUER_ID != '' && secrets.ASC_API_KEY_P8_BASE64 != '' }}
+          INPUT_VERSION: ${{ github.event.inputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          MODE="$REQUESTED_MODE"
+          CAN_ADHOC="false"
+          CAN_TESTFLIGHT="false"
+
+          if [[ "$HAS_TEAM" == "true" && "$HAS_P12" == "true" && "$HAS_P12_PWD" == "true" && "$HAS_ADHOC_PROFILE" == "true" ]]; then
+            CAN_ADHOC="true"
+          fi
+          if [[ "$HAS_TEAM" == "true" && "$HAS_P12" == "true" && "$HAS_P12_PWD" == "true" && "$HAS_APPSTORE_PROFILE" == "true" && "$HAS_ASC_KEY" == "true" ]]; then
+            CAN_TESTFLIGHT="true"
+          fi
+
+          if [[ "$MODE" == "auto" ]]; then
+            if [[ "$CAN_ADHOC" == "true" ]]; then
+              MODE="ad-hoc"
+            elif [[ "$CAN_TESTFLIGHT" == "true" ]]; then
+              MODE="testflight"
+            else
+              MODE="unsigned"
+            fi
+          elif [[ "$MODE" == "ad-hoc" && "$CAN_ADHOC" != "true" ]]; then
+            echo "::error::Ad Hoc mode requested, but required GitHub Secrets are missing (APPLE_TEAM_ID, APPLE_DIST_CERT_P12_BASE64, APPLE_DIST_CERT_PASSWORD, APPLE_ADHOC_PROFILE_BASE64)."
+            exit 1
+          elif [[ "$MODE" == "testflight" && "$CAN_TESTFLIGHT" != "true" ]]; then
+            echo "::error::TestFlight mode requested, but required GitHub Secrets are missing (APPLE_TEAM_ID, APPLE_DIST_CERT_P12_BASE64, APPLE_DIST_CERT_PASSWORD, APPLE_APPSTORE_PROFILE_BASE64, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64)."
+            exit 1
+          fi
+
+          BUNDLE_ID=$(printf '%s' "${VAR_BUNDLE_ID:-${SEC_BUNDLE_ID:-com.personal.auramusic.player}}" | tr -d '[:space:]')
+          DEFAULT_VER=$(grep -E 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          MKT_VER="${INPUT_VERSION:-${DEFAULT_VER:-1.0.0}}"
+          BUILD_NUM="${GITHUB_RUN_NUMBER}"
+
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=$MKT_VER" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+
+          echo "Distribution mode: $MODE"
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Version: $MKT_VER (Build $BUILD_NUM)"
+
       - name: Install XcodeGen & Generate AuraMusic.xcodeproj
         run: |
           brew list xcodegen || brew install xcodegen
           xcodegen generate
+
+      - name: Validate AppIcon & Privacy Manifest
+        run: |
+          set -euo pipefail
+          ICON="AuraMusic/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          test -f "$ICON"
+          ALPHA=$(sips -g hasAlpha "$ICON" | awk '/hasAlpha:/ {print $2}')
+          echo "AppIcon-1024.png hasAlpha=$ALPHA"
+          if [[ "$ALPHA" != "no" ]]; then
+            echo "::error::AppIcon-1024.png contains an alpha channel (App Store Connect rejects alpha with ITMS-90717)."
+            exit 1
+          fi
+          plutil -lint AuraMusic/Info.plist
+          plutil -lint AuraMusic/Resources/PrivacyInfo.xcprivacy
 
       - name: Run Unit Tests on iOS Simulator
         run: |
@@ -31,31 +136,367 @@ jobs:
             -project AuraMusic.xcodeproj \
             -scheme AuraMusic \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
+            MARKETING_VERSION="${{ steps.resolve-mode.outputs.marketing_version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.resolve-mode.outputs.build_number }}" \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Build Release iOS App Archive (Unsigned for Windows Sideloadly / AltStore / SideStore)
+      - name: Import Apple Distribution Certificate & Provisioning Profile
+        id: signing
+        if: steps.resolve-mode.outputs.mode == 'ad-hoc' || steps.resolve-mode.outputs.mode == 'testflight'
+        env:
+          MODE: ${{ steps.resolve-mode.outputs.mode }}
+          BUNDLE_ID: ${{ steps.resolve-mode.outputs.bundle_id }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          P12_B64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+          P12_PWD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+          ADHOC_PROFILE_B64: ${{ secrets.APPLE_ADHOC_PROFILE_BASE64 }}
+          APPSTORE_PROFILE_B64: ${{ secrets.APPLE_APPSTORE_PROFILE_BASE64 }}
         run: |
+          set -euo pipefail
+          TEAM_ID=$(printf '%s' "$TEAM_ID" | tr -d '[:space:]')
+          BUNDLE_ID=$(printf '%s' "$BUNDLE_ID" | tr -d '[:space:]')
+          CERT_DIR="$RUNNER_TEMP/signing"
+          mkdir -p "$CERT_DIR"
+          KEYCHAIN_PATH="$RUNNER_TEMP/auramusic-build.keychain-db"
+          KEYCHAIN_PWD=$(openssl rand -base64 24)
+
+          echo "::add-mask::$KEYCHAIN_PWD"
+          echo "$KEYCHAIN_PWD" > "$CERT_DIR/kc_pwd"
+          chmod 600 "$CERT_DIR/kc_pwd"
+
+          printf '%s' "$P12_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_DIR/dist.p12"
+          if [[ "$MODE" == "ad-hoc" ]]; then
+            printf '%s' "$ADHOC_PROFILE_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_DIR/profile.mobileprovision"
+          else
+            printf '%s' "$APPSTORE_PROFILE_B64" | tr -d '[:space:]' | base64 --decode > "$CERT_DIR/profile.mobileprovision"
+          fi
+
+          # Create ephemeral CI keychain and import Apple Distribution certificate
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERT_DIR/dist.p12" -P "$P12_PWD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+
+          echo "Installed signing identities (names only):"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          # Decode and verify provisioning profile matches Team ID + exact Bundle ID
+          security cms -D -i "$CERT_DIR/profile.mobileprovision" > "$CERT_DIR/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$CERT_DIR/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$CERT_DIR/profile.plist")
+          PROFILE_EXP=$(/usr/libexec/PlistBuddy -c "Print :ExpirationDate" "$CERT_DIR/profile.plist")
+          APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$CERT_DIR/profile.plist")
+          EXPECTED_APP_ID="${TEAM_ID}.${BUNDLE_ID}"
+          WILDCARD_APP_ID="${TEAM_ID}.*"
+
+          if [[ "$APP_ID" != "$EXPECTED_APP_ID" && "$APP_ID" != "$WILDCARD_APP_ID" ]]; then
+            echo "::error::Provisioning profile application-identifier ($APP_ID) does not match APPLE_TEAM_ID.IOS_BUNDLE_IDENTIFIER ($EXPECTED_APP_ID). Update IOS_BUNDLE_IDENTIFIER or regenerate your profile so iOS preserves app data on updates."
+            exit 1
+          fi
+
+          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES_DIR"
+          cp "$CERT_DIR/profile.mobileprovision" "$PROFILES_DIR/${PROFILE_UUID}.mobileprovision"
+
+          echo "profile_uuid=$PROFILE_UUID" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "profile_exp=$PROFILE_EXP" >> "$GITHUB_OUTPUT"
+          echo "Profile verified: $PROFILE_NAME (expires: $PROFILE_EXP)"
+
+      - name: Build Signed Release Archive & Export IPA
+        if: steps.resolve-mode.outputs.mode == 'ad-hoc' || steps.resolve-mode.outputs.mode == 'testflight'
+        env:
+          MODE: ${{ steps.resolve-mode.outputs.mode }}
+          BUNDLE_ID: ${{ steps.resolve-mode.outputs.bundle_id }}
+          MKT_VER: ${{ steps.resolve-mode.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.resolve-mode.outputs.build_number }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROFILE_UUID: ${{ steps.signing.outputs.profile_uuid }}
+        run: |
+          set -euo pipefail
+          TEAM_ID=$(printf '%s' "$TEAM_ID" | tr -d '[:space:]')
+          BUNDLE_ID=$(printf '%s' "$BUNDLE_ID" | tr -d '[:space:]')
+          mkdir -p build
+
+          xcodebuild clean archive \
+            -project AuraMusic.xcodeproj \
+            -scheme AuraMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/AuraMusic.xcarchive \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION="$MKT_VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID"
+
+          EXPORT_METHOD="release-testing"
+          THINNING_BLOCK=$(printf '            <key>thinning</key>\n            <string>&lt;none&gt;</string>')
+          if [[ "$MODE" == "testflight" ]]; then
+            EXPORT_METHOD="app-store-connect"
+            THINNING_BLOCK=""
+          fi
+
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>destination</key>
+            <string>export</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>Apple Distribution</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          ${THINNING_BLOCK}
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PROFILE_UUID}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath build/AuraMusic.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist
+
+          IPA_PATH=$(find build/export -maxdepth 2 -name "*.ipa" | head -n 1)
+          test -n "$IPA_PATH"
+          cp "$IPA_PATH" build/AuraMusic.ipa
+          ls -lh build/AuraMusic.ipa
+
+      - name: Generate HTTPS OTA Manifest & Install Page (Ad Hoc)
+        id: ota
+        if: steps.resolve-mode.outputs.mode == 'ad-hoc'
+        env:
+          BUNDLE_ID: ${{ steps.resolve-mode.outputs.bundle_id }}
+          MKT_VER: ${{ steps.resolve-mode.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.resolve-mode.outputs.build_number }}
+          PROFILE_EXP: ${{ steps.signing.outputs.profile_exp }}
+          CUSTOM_OTA_BASE: ${{ vars.OTA_BASE_URL }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          OTA_BASE="${CUSTOM_OTA_BASE:-https://${REPO_OWNER}.github.io/${REPO_NAME}}"
+          OTA_BASE="${OTA_BASE%/}"
+          mkdir -p build/ota
+          cp build/AuraMusic.ipa build/ota/AuraMusic.ipa
+
+          ICON_SRC="AuraMusic/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          sips -z 57 57 "$ICON_SRC" --out build/ota/icon-57.png >/dev/null
+          sips -z 512 512 "$ICON_SRC" --out build/ota/icon-512.png >/dev/null
+
+          cat > build/ota/manifest.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>${OTA_BASE}/AuraMusic.ipa</string>
+                  </dict>
+                  <dict>
+                    <key>kind</key>
+                    <string>display-image</string>
+                    <key>url</key>
+                    <string>${OTA_BASE}/icon-57.png</string>
+                  </dict>
+                  <dict>
+                    <key>kind</key>
+                    <string>full-size-image</string>
+                    <key>url</key>
+                    <string>${OTA_BASE}/icon-512.png</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>${BUNDLE_ID}</string>
+                  <key>bundle-version</key>
+                  <string>${MKT_VER}</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>AuraMusic</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint build/ota/manifest.plist
+
+          cat > build/ota/index.html <<EOF
+          <!doctype html>
+          <html lang="ru">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+            <title>Установить AuraMusic</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0d0d12; color: #fff; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
+              .card { width: 100%; max-width: 380px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 26px; padding: 28px 24px; text-align: center; backdrop-filter: blur(18px); }
+              img { width: 104px; height: 104px; border-radius: 24px; box-shadow: 0 12px 30px rgba(0,0,0,0.45); }
+              h1 { font-size: 24px; margin: 16px 0 6px; }
+              .meta { color: rgba(255,255,255,0.72); font-size: 14px; margin-bottom: 22px; line-height: 1.5; }
+              .btn { display: block; background: #FA233B; color: #fff; text-decoration: none; font-weight: 700; font-size: 17px; padding: 15px 20px; border-radius: 14px; }
+              .note { color: rgba(255,255,255,0.55); font-size: 12px; margin-top: 16px; line-height: 1.45; }
+              code { color: rgba(255,255,255,0.8); font-size: 11px; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <img src="icon-512.png" alt="AuraMusic">
+              <h1>AuraMusic</h1>
+              <div class="meta">
+                Версия <strong>${MKT_VER}</strong> (Build ${BUILD_NUM})<br>
+                Ad Hoc подпись · действует до:<br>
+                <strong>${PROFILE_EXP}</strong>
+              </div>
+              <a class="btn" href="itms-services://?action=download-manifest&amp;url=${OTA_BASE}/manifest.plist">Установить / Обновить</a>
+              <div class="note">
+                Откройте эту страницу в <strong>Safari</strong> на зарегистрированном iPhone.<br>
+                При обновлении поверх старой Ad Hoc версии все плейлисты, настройки, тексты и скачанные треки сохраняются автоматически.<br><br>
+                <code>${BUNDLE_ID}</code>
+              </div>
+            </div>
+          </body>
+          </html>
+          EOF
+
+          touch build/ota/.nojekyll
+          echo "ota_url=${OTA_BASE}/" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to TestFlight (App Store Connect)
+        if: steps.resolve-mode.outputs.mode == 'testflight'
+        env:
+          KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          KEY_P8_B64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$KEY_P8_B64" | tr -d '[:space:]' | base64 --decode > "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+          xcrun altool --upload-app \
+            -f build/AuraMusic.ipa \
+            -t ios \
+            --apiKey "$KEY_ID" \
+            --apiIssuer "$ISSUER_ID"
+
+      - name: Build Release iOS App Archive (Unsigned Fallback)
+        if: steps.resolve-mode.outputs.mode == 'unsigned'
+        env:
+          BUNDLE_ID: ${{ steps.resolve-mode.outputs.bundle_id }}
+          MKT_VER: ${{ steps.resolve-mode.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.resolve-mode.outputs.build_number }}
+        run: |
+          set -euo pipefail
           xcodebuild clean build \
             -project AuraMusic.xcodeproj \
             -scheme AuraMusic \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/DerivedData \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION="$MKT_VER" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
-
-      - name: Package AuraMusic.ipa Artifact
-        run: |
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/AuraMusic.app build/Payload/
           cd build
           zip -qry AuraMusic.ipa Payload
           ls -lh AuraMusic.ipa
 
-      - name: Upload AuraMusic.ipa for Windows Download
+      - name: Upload AuraMusic.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AuraMusic-iOS-IPA
           path: build/AuraMusic.ipa
           retention-days: 30
+
+      - name: Upload OTA Web Bundle Artifact (Ad Hoc)
+        if: steps.resolve-mode.outputs.mode == 'ad-hoc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraMusic-OTA-WebBundle
+          path: build/ota
+          retention-days: 30
+
+      - name: Stage GitHub Pages OTA Artifact
+        if: steps.resolve-mode.outputs.mode == 'ad-hoc' && vars.ENABLE_GITHUB_PAGES_OTA == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/ota
+
+      - name: Write Build Summary
+        if: always()
+        env:
+          MODE: ${{ steps.resolve-mode.outputs.mode }}
+          BUNDLE_ID: ${{ steps.resolve-mode.outputs.bundle_id }}
+          MKT_VER: ${{ steps.resolve-mode.outputs.marketing_version }}
+          BUILD_NUM: ${{ steps.resolve-mode.outputs.build_number }}
+          PROFILE_EXP: ${{ steps.signing.outputs.profile_exp }}
+          OTA_URL: ${{ steps.ota.outputs.ota_url }}
+          PAGES_ENABLED: ${{ vars.ENABLE_GITHUB_PAGES_OTA }}
+        run: |
+          {
+            echo "## AuraMusic iOS Build Summary"
+            echo "- **Mode:** \`${MODE:-unknown}\`"
+            echo "- **Version:** \`${MKT_VER:-1.0.0} (${BUILD_NUM:-?})\`"
+            echo "- **Bundle ID:** \`${BUNDLE_ID:-com.personal.auramusic.player}\`"
+            if [[ -n "${PROFILE_EXP:-}" ]]; then
+              echo "- **Provisioning Profile Expires:** ${PROFILE_EXP}"
+            fi
+            if [[ "$MODE" == "ad-hoc" && "$PAGES_ENABLED" == "true" ]]; then
+              echo "- **iPhone Safari OTA Install:** ${OTA_URL}"
+            elif [[ "$MODE" == "unsigned" ]]; then
+              echo "- **Note:** Built unsigned because Apple Developer signing secrets are not configured yet. See \`PERMANENT_INSTALL_GUIDE.md\` for 1-year Ad Hoc OTA / TestFlight setup."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean Up Temporary Signing Material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/auramusic-build.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/signing" "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/private_keys"
+
+  deploy-ota-pages:
+    name: Publish Ad Hoc OTA Page to GitHub Pages
+    needs: build-unsigned-ipa
+    if: needs.build-unsigned-ipa.outputs.signing_mode == 'ad-hoc' && vars.ENABLE_GITHUB_PAGES_OTA == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

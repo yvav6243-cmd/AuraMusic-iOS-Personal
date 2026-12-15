@@ -58,7 +58,14 @@ public final class LocalAudioFileImporter: ObservableObject {
                 try fileManager.copyItem(at: sourceURL, to: destinationURL)
 
                 let track = await extractAudioMetadata(from: destinationURL, relativePath: relativePath)
-                PersistenceController.shared.upsertTrack(track, addToLibrary: true)
+                let persisted = PersistenceController.shared.upsertTrack(track, addToLibrary: true, reload: false)
+                if let artURL = track.artworkURL,
+                   !(persisted.artworkURLString?.contains("AuraLocalFiles/CustomCovers/") ?? false) {
+                    persisted.artworkURLString = PersistenceController.portableSandboxPath(from: artURL)
+                }
+                persisted.streamURLString = relativePath
+                try? PersistenceController.shared.context.save()
+                PersistenceController.shared.reloadAll()
                 importedTracks.append(track)
             } catch {
                 continue
@@ -1061,7 +1068,7 @@ public struct ListeningReplayStatsView: View {
                 } else {
                     ForEach(topPlayedTracks.prefix(20), id: \.trackID) { entity in
                         HStack(spacing: 12) {
-                            AuraArtworkView(url: entity.artworkURLString.flatMap(URL.init(string:)), size: 46, cornerRadius: 8)
+                            AuraArtworkView(url: entity.artworkURLString.flatMap { PersistenceController.resolveLiveSandboxFileURL(from: $0) ?? URL(string: $0) }, size: 46, cornerRadius: 8)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entity.title)
                                     .font(.system(size: 15, weight: .semibold))

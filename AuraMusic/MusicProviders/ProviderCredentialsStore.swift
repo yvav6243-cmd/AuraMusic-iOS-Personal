@@ -37,7 +37,12 @@ public final class ProviderCredentialsStore: ObservableObject {
         }
     }
 
-    @Published public var enabledProviders: Set<MusicProviderType> = Set(MusicProviderType.allCases)
+    internal static let enabledProvidersDefaultsKey = "aura.providers.enabled.v1"
+    private var isRestoringEnabledProviders: Bool = false
+
+    @Published public var enabledProviders: Set<MusicProviderType> = Set(MusicProviderType.allCases) {
+        didSet { persistEnabledProvidersIfReady() }
+    }
     /// Ordered list of currently active & configured providers, updated automatically whenever API keys change
     @Published public private(set) var activePriorityProviders: [MusicProviderType] = []
     @Published public private(set) var primaryAutoSelectedProvider: MusicProviderType = .audius
@@ -57,7 +62,27 @@ public final class ProviderCredentialsStore: ObservableObject {
         self.spotifyAccessToken = Self.readKeychain(key: "aura.token.spotifyAccess") ?? ""
         self.soundCloudClientID = Self.readKeychain(key: "aura.token.soundcloud") ?? ""
         saveKeychain(key: "aura.token.youtube", value: resolvedYTKey)
+        restoreEnabledProviders(from: .standard)
         refreshActiveProviderPriority()
+    }
+
+    internal func restoreEnabledProviders(from defaults: UserDefaults = .standard) {
+        guard let rawValues = defaults.stringArray(forKey: Self.enabledProvidersDefaultsKey) else {
+            return
+        }
+        isRestoringEnabledProviders = true
+        defer { isRestoringEnabledProviders = false }
+        let restored = Set(rawValues.compactMap(MusicProviderType.init(rawValue:)))
+        self.enabledProviders = (restored.isEmpty && !rawValues.isEmpty) ? Set(MusicProviderType.allCases) : restored
+    }
+
+    internal func persistEnabledProviders(to defaults: UserDefaults = .standard) {
+        defaults.set(enabledProviders.map(\.rawValue).sorted(), forKey: Self.enabledProvidersDefaultsKey)
+    }
+
+    private func persistEnabledProvidersIfReady() {
+        guard !isRestoringEnabledProviders else { return }
+        persistEnabledProviders(to: .standard)
     }
 
     /// Returns true ONLY if this provider has an active, configured API ready for full playback
@@ -144,7 +169,7 @@ public final class ProviderCredentialsStore: ObservableObject {
         guard !value.isEmpty else { return }
         var insertQuery = query
         insertQuery[kSecValueData as String] = data
-        insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(insertQuery as CFDictionary, nil)
     }
 
