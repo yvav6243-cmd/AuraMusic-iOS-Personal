@@ -20,6 +20,14 @@ on:
         required: false
         default: ""
         type: string
+      runner:
+        description: "GitHub macOS runner pool (switch if one pool is queued)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
   # Optional: Uncomment if you use TestFlight and want an automatic build refresh every 60 days
   # so internal TestFlight builds (90-day Apple limit) never expire:
   # schedule:
@@ -37,7 +45,7 @@ concurrency:
 jobs:
   build-unsigned-ipa:
     name: Build AuraMusic.ipa on macOS 15 (Xcode 16)
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     outputs:
       signing_mode: ${{ steps.resolve-mode.outputs.mode }}
       bundle_id: ${{ steps.resolve-mode.outputs.bundle_id }}
@@ -50,7 +58,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select Xcode 16
-        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+        run: |
+          if [[ -d "/Applications/Xcode.app" ]]; then
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          fi
+          xcodebuild -version
 
       - name: Resolve Distribution Mode & Version
         id: resolve-mode
