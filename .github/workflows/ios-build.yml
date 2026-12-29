@@ -138,6 +138,7 @@ jobs:
           fi
           plutil -lint AuraMusic/Info.plist
           plutil -lint AuraMusic/Resources/PrivacyInfo.xcprivacy
+          plutil -lint AuraMusic/Resources/AuraMusicCarPlay.entitlements
 
       - name: Run Unit Tests on iOS Simulator
         run: |
@@ -227,11 +228,18 @@ jobs:
           BUILD_NUM: ${{ steps.resolve-mode.outputs.build_number }}
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_UUID: ${{ steps.signing.outputs.profile_uuid }}
+          ENABLE_CARPLAY: ${{ vars.ENABLE_CARPLAY_ENTITLEMENT }}
         run: |
           set -euo pipefail
           TEAM_ID=$(printf '%s' "$TEAM_ID" | tr -d '[:space:]')
           BUNDLE_ID=$(printf '%s' "$BUNDLE_ID" | tr -d '[:space:]')
           mkdir -p build
+
+          EXTRA_ARCHIVE_ARGS=()
+          if [[ "$ENABLE_CARPLAY" == "true" ]]; then
+            echo "Enabling Apple CarPlay Audio entitlement (AuraMusicCarPlay.entitlements)"
+            EXTRA_ARCHIVE_ARGS+=("CODE_SIGN_ENTITLEMENTS=AuraMusic/Resources/AuraMusicCarPlay.entitlements")
+          fi
 
           xcodebuild clean archive \
             -project AuraMusic.xcodeproj \
@@ -245,7 +253,8 @@ jobs:
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID"
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            "${EXTRA_ARCHIVE_ARGS[@]}"
 
           EXPORT_METHOD="release-testing"
           THINNING_BLOCK=$(printf '            <key>thinning</key>\n            <string>&lt;none&gt;</string>')

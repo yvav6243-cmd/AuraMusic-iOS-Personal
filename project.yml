@@ -27,6 +27,7 @@ targets:
         excludes:
           - "Info.plist"
           - "Resources/PrivacyInfo.xcprivacy"
+          - "Resources/AuraMusicCarPlay.entitlements"
     resources:
       - path: AuraMusic/Resources/Assets.xcassets
       - path: AuraMusic/Resources/PrivacyInfo.xcprivacy
@@ -53,6 +54,7 @@ targets:
       - WebKit
       - ActivityKit
       - NaturalLanguage
+      - CarPlay
 
   AuraMusicTests:
     type: bundle.unit-test

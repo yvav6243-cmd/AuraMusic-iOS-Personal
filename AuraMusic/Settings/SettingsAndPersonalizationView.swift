@@ -8,6 +8,7 @@ public struct SettingsAndPersonalizationView: View {
     @ObservedObject var credentials: ProviderCredentialsStore = .shared
     @ObservedObject var persistence: PersistenceController = .shared
     @ObservedObject var downloadManager: OfflineDownloadManager = .shared
+    @ObservedObject var carMonitor: CarAudioConnectionMonitor = .shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var musicKitStatus: MusicAuthorization.Status = MusicAuthorization.currentStatus
@@ -167,7 +168,61 @@ public struct SettingsAndPersonalizationView: View {
                     }
                 }
 
-                // 5. Personal Library Backup, Restore & Storage
+                // 5. Car, Hyundai Bluetooth & Apple CarPlay
+                Section {
+                    HStack {
+                        Label("Car Connection", systemImage: "car.fill")
+                        Spacer()
+                        Text(carConnectionStatusText)
+                            .foregroundStyle(carMonitor.isCarConnected ? .green : .secondary)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+
+                    Button {
+                        dismiss()
+                        carMonitor.openCarModeManually()
+                    } label: {
+                        Label("Open Car Mode (Apple Music Car UI)", systemImage: "car.front.waves.up.fill")
+                            .foregroundStyle(AuraTheme.accentPink)
+                    }
+
+                    Toggle("Auto-Open Car Mode on Car Bluetooth", isOn: $carMonitor.autoLaunchCarModeOnCarBluetooth)
+                        .tint(AuraTheme.accentPink)
+
+                    Toggle("Auto-Resume Playback in Car", isOn: $carMonitor.autoResumeOnCarBluetooth)
+                        .tint(AuraTheme.accentPink)
+
+                    Toggle("Keep Screen Awake in Car Mode", isOn: $carMonitor.keepScreenAwakeInCarMode)
+                        .tint(AuraTheme.accentPink)
+
+                    Toggle("Treat Any Bluetooth Audio as Car", isOn: $carMonitor.treatAnyBluetoothAsCar)
+                        .tint(AuraTheme.accentPink)
+
+                    if let btName = carMonitor.activeBluetoothDeviceName {
+                        if carMonitor.isDeviceRememberedAsCar(btName) {
+                            Button(role: .destructive) {
+                                carMonitor.removeRememberedCarDevice(btName)
+                                statusBanner = "Removed \(btName) from saved car devices."
+                            } label: {
+                                Label("Forget \"\(btName)\" as Car Device", systemImage: "minus.circle")
+                            }
+                        } else {
+                            Button {
+                                carMonitor.rememberCurrentBluetoothDeviceAsCar(btName)
+                                statusBanner = "Saved \"\(btName)\" as your Hyundai / Car device."
+                            } label: {
+                                Label("Remember \"\(btName)\" as Car Device", systemImage: "plus.circle.fill")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Car, Hyundai Bluetooth & CarPlay")
+                } footer: {
+                    Text("Hyundai Bluetooth AVRCP 1.6 metadata, album art, queue index, and steering-wheel buttons work automatically. Native CarPlay activates when built with Apple's CarPlay Audio entitlement.")
+                }
+
+                // 6. Personal Library Backup, Restore & Storage
                 Section("Personal Library Backup & Storage") {
                     Button {
                         if let data = try? persistence.exportBackupJSONData() {
@@ -266,6 +321,19 @@ public struct SettingsAndPersonalizationView: View {
 
     private var appBundleIdentifier: String {
         Bundle.main.bundleIdentifier ?? "com.personal.auramusic.player"
+    }
+
+    private var carConnectionStatusText: String {
+        if carMonitor.isCarPlayConnected {
+            return "Apple CarPlay"
+        }
+        if carMonitor.isCarConnected, let name = carMonitor.connectedDeviceName {
+            return name
+        }
+        if let bt = carMonitor.activeBluetoothDeviceName {
+            return "BT: \(bt)"
+        }
+        return "Not Connected"
     }
 }
 

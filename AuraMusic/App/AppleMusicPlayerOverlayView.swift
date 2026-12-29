@@ -151,6 +151,7 @@ public struct ExpandedPlayerLayoutMetrics: Equatable, Sendable {
 
 public struct AppleMusicPlayerOverlayView: View {
     @ObservedObject var player: UniversalAudioPlayerEngine = .shared
+    @ObservedObject private var carMonitor: CarAudioConnectionMonitor = .shared
     @StateObject private var dragController = PlayerSheetDragController()
     @Environment(\.scenePhase) private var scenePhase
     @State private var measuredSafeGlobalFrame: CGRect = .zero
@@ -323,12 +324,32 @@ public struct AppleMusicPlayerOverlayView: View {
         isPlayerExpanded && activeOverlayTab == .lyrics && hasCurrentTrack && isAppActive
     }
 
+    public static func shouldPreventScreenAutoLock(
+        isPlayerExpanded: Bool,
+        activeOverlayTab: UniversalAudioPlayerEngine.ExpandedOverlayTab,
+        hasCurrentTrack: Bool,
+        isAppActive: Bool,
+        isCarModePresented: Bool,
+        keepScreenAwakeInCarMode: Bool
+    ) -> Bool {
+        let forLyrics = shouldPreventScreenAutoLock(
+            isPlayerExpanded: isPlayerExpanded,
+            activeOverlayTab: activeOverlayTab,
+            hasCurrentTrack: hasCurrentTrack,
+            isAppActive: isAppActive
+        )
+        let forCarMode = isCarModePresented && keepScreenAwakeInCarMode && isAppActive
+        return forLyrics || forCarMode
+    }
+
     private var keepScreenAwakeForLyrics: Bool {
         Self.shouldPreventScreenAutoLock(
             isPlayerExpanded: player.isPlayerExpanded,
             activeOverlayTab: player.activeOverlayTab,
             hasCurrentTrack: player.currentTrack != nil,
-            isAppActive: scenePhase == .active
+            isAppActive: scenePhase == .active,
+            isCarModePresented: carMonitor.isCarModePresented,
+            keepScreenAwakeInCarMode: carMonitor.keepScreenAwakeInCarMode
         )
     }
 

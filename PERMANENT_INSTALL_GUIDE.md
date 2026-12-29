@@ -118,3 +118,20 @@
 3. Установи новую подписанную **AuraMusic** (Ad Hoc OTA или TestFlight) и открой её один раз.
 4. Скопируй `AuraDownloads` и `AuraLocalFiles` внутрь новой папки **На iPhone → AuraMusic**.
 5. В новой **AuraMusic** открой **Settings → Restore Library from Backup (.json)** и выбери сохранённый JSON-файл. Перезапусти приложение — все плейлисты, обложки, кастомные тексты и скачанные треки на месте!
+
+---
+
+## Подключение к машине Hyundai (Bluetooth и Apple CarPlay)
+
+### Что работает сразу по Bluetooth (без дополнительных разрешений Apple)
+- **Экран магнитолы Hyundai и кнопки на руле (AVRCP 1.6):** AuraMusic передаёт название трека, исполнителя, альбом, жанр, стабильный ID, обложку, позицию в очереди (`Трек X из Y`), а также принимает команды с руля и магнитолы (Play, Pause, Stop, Следующий/Предыдущий трек, Перемотка, Shuffle, Repeat и Избранное).
+- **Режим авто как в Apple Music (на iPhone):** при подключении к Bluetooth Hyundai (`Hyundai`, `Elantra`, `Sonata`, `Tucson`, `Santa Fe`, `Creta`, `Solaris`, `Palisade`, `Kona`, `Ioniq`, `Kia`, `Genesis`, `Bluelink`, `ccNC` и др.) автоматически открывается (или предлагается баннером) крупный тёмный интерфейс с 4 вкладками (`Сейчас`, `Главная`, `Медиатека`, `Далее`), поддержкой горизонтальной ориентации и защитой от выключения экрана.
+- Если Bluetooth вашей магнитолы называется нестандартно: подключите телефон и в **Settings → Car, Hyundai Bluetooth & CarPlay** нажмите **Remember "..." as Car Device** (или включите **Treat Any Bluetooth Audio as Car**).
+
+### Как включить иконку AuraMusic на экране Hyundai через Apple CarPlay
+1. После оформления платного **Apple Developer Program (\$99/год)** отправьте бесплатный запрос на **CarPlay Audio entitlement** (`com.apple.developer.carplay-audio`) в разделе Apple Developer CarPlay Request.
+2. После одобрения включите **CarPlay Audio App** у вашего Bundle ID и пересоздайте Ad Hoc / App Store Provisioning Profile (обновив секрет в GitHub).
+3. В GitHub → **Settings → Secrets and variables → Actions → Variables** добавьте переменную:
+   - `ENABLE_CARPLAY_ENTITLEMENT` = `true`
+4. Запустите сборку — в неё автоматически подключится `AuraMusic/Resources/AuraMusicCarPlay.entitlements`, и на экране Hyundai в CarPlay появится полноценный интерфейс AuraMusic с 4 вкладками (`Listen Now`, `Library`, `Playlists`, `Radio`) и экраном `Now Playing` (`Up Next`, Shuffle, Repeat, Избранное).
+   *(Пока `ENABLE_CARPLAY_ENTITLEMENT` не включена, обычные Ad Hoc и Sideloadly сборки продолжают подписываться и работать без ошибок.)*

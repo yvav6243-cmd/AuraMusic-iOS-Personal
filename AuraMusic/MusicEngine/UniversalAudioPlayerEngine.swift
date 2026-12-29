@@ -1167,10 +1167,18 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                     self.pause()
                 }
             }
+            switch reason {
+            case .newDeviceAvailable, .oldDeviceUnavailable, .override, .categoryChange, .routeConfigurationChange:
+                Task { @MainActor in
+                    CarAudioConnectionMonitor.shared.refreshFromCurrentAudioRoute(reason: reason)
+                }
+            default:
+                break
+            }
         }
     }
 
-    // MARK: - Lock Screen & Control Center Remote Commands
+    // MARK: - Lock Screen, Hyundai Bluetooth AVRCP & CarPlay Remote Commands
 
     private func configureRemoteCommandCenter() {
         UIApplication.shared.beginReceivingRemoteControlEvents()
@@ -1205,12 +1213,20 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             return .success
         }
 
-        // Explicitly disable skip ±5s/±15s and seek-step commands so Lock Screen ALWAYS displays
-        // Previous Track (⏮) and Next Track (⏭) instead of 5-second skip buttons!
+        commandCenter.stopCommand.isEnabled = true
+        commandCenter.stopCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.handleRemoteStopCommand() }
+            return .success
+        }
+
+        // Explicitly disable skip ±5s/±15s, seek-step, and playback-rate commands so Lock Screen
+        // and Hyundai steering-wheel controls ALWAYS use Previous Track (⏮) and Next Track (⏭)!
         commandCenter.skipBackwardCommand.isEnabled = false
         commandCenter.skipForwardCommand.isEnabled = false
         commandCenter.seekBackwardCommand.isEnabled = false
         commandCenter.seekForwardCommand.isEnabled = false
+        commandCenter.changePlaybackRateCommand.isEnabled = false
 
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.nextTrackCommand.addTarget { [weak self] _ in
@@ -1239,6 +1255,133 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                 self.seek(to: bounds.start + clampedDisplay)
             }
             return .success
+        }
+
+        commandCenter.changeShuffleModeCommand.isEnabled = true
+        commandCenter.changeShuffleModeCommand.addTarget { [weak self] event in
+            guard let self,
+                  let shuffleEvent = event as? MPChangeShuffleModeCommandEvent else {
+                return .commandFailed
+            }
+            Task { @MainActor in
+                self.applyRemoteShuffleMode(shuffleEvent.shuffleType)
+            }
+            return .success
+        }
+
+        commandCenter.changeRepeatModeCommand.isEnabled = true
+        commandCenter.changeRepeatModeCommand.addTarget { [weak self] event in
+            guard let self,
+                  let repeatEvent = event as? MPChangeRepeatModeCommandEvent else {
+                return .commandFailed
+            }
+            Task { @MainActor in
+                self.applyRemoteRepeatMode(repeatEvent.repeatType)
+            }
+            return .success
+        }
+
+        commandCenter.likeCommand.isEnabled = true
+        commandCenter.likeCommand.localizedTitle = "Favorite"
+        commandCenter.likeCommand.localizedShortTitle = "Favorite"
+        commandCenter.likeCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in
+                _ = self.handleRemoteLikeCommand()
+            }
+            return .success
+        }
+
+        syncRemoteCommandCenterStates()
+    }
+
+    public func handleRemoteStopCommand() {
+        pause(recordCooldownAt: nil)
+        refreshNowPlayingMetadata()
+    }
+
+    public func applyRemoteShuffleMode(_ type: MPShuffleType) {
+        let shouldShuffle = (type != .off)
+        if shouldShuffle && !isShuffled {
+            upNextQueue.shuffle()
+        }
+        isShuffled = shouldShuffle
+        syncRemoteCommandCenterStates()
+        refreshNowPlayingMetadata()
+    }
+
+    public func applyRemoteRepeatMode(_ type: MPRepeatType) {
+        switch type {
+        case .off:
+            repeatMode = .off
+        case .one:
+            repeatMode = .one
+        case .all:
+            repeatMode = .all
+        @unknown default:
+            repeatMode = .off
+        }
+        syncRemoteCommandCenterStates()
+        refreshNowPlayingMetadata()
+    }
+
+    @discardableResult
+    public func handleRemoteLikeCommand() -> Bool {
+        guard let track = currentTrack else { return false }
+        PersistenceController.shared.toggleFavorite(track)
+        let isFav = PersistenceController.shared.isTrackFavorite(track.id)
+        syncRemoteCommandCenterStates()
+        return isFav
+    }
+
+    public func syncRemoteCommandCenterStates() {
+        let commandCenter = MPRemoteCommandCenter.shared()
+        commandCenter.changeShuffleModeCommand.currentShuffleType = isShuffled ? .items : .off
+        switch repeatMode {
+        case .off:
+            commandCenter.changeRepeatModeCommand.currentRepeatType = .off
+        case .all:
+            commandCenter.changeRepeatModeCommand.currentRepeatType = .all
+        case .one:
+            commandCenter.changeRepeatModeCommand.currentRepeatType = .one
+        }
+        if let track = currentTrack {
+            commandCenter.likeCommand.isEnabled = true
+            commandCenter.likeCommand.isActive = PersistenceController.shared.isTrackFavorite(track.id)
+        } else {
+            commandCenter.likeCommand.isEnabled = false
+            commandCenter.likeCommand.isActive = false
+        }
+    }
+
+    public func handleCarBluetoothConnected(deviceName: String?, shouldAutoResume: Bool) {
+        if currentTrack == nil {
+            let persistence = PersistenceController.shared
+            let map = Dictionary(uniqueKeysWithValues: persistence.libraryTracks.map { ($0.trackID, $0) })
+            let candidate = persistence.recentHistory.compactMap { map[$0.trackID] }.first
+                ?? persistence.libraryTracks.first
+            if let entity = candidate {
+                let track = entity.toUniversalTrack()
+                currentTrack = track
+                duration = max(track.duration, 0)
+            }
+        }
+
+        if shouldAutoResume, let track = currentTrack, !isPlaying {
+            if primaryPlayer.currentItem == nil && activeYouTubeVideoID == nil {
+                play(track, queue: [])
+            } else {
+                resume(recordCooldownAt: nil)
+            }
+            return
+        }
+
+        if currentTrack != nil {
+            if activeYouTubeVideoID == nil {
+                configureAudioSession(mixWithWebKit: false)
+            }
+            refreshNowPlayingMetadata()
+            syncRemoteCommandCenterStates()
         }
     }
 
@@ -2104,14 +2247,23 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     public func playNext(_ track: UniversalTrack) {
         upNextQueue.insert(track, at: 0)
         scheduleUpcomingStreamPrewarm()
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
+        }
     }
 
     public func addToQueue(_ track: UniversalTrack) {
         upNextQueue.append(track)
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
+        }
     }
 
     public func removeFromQueue(at offsets: IndexSet) {
         upNextQueue.remove(atOffsets: offsets)
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
+        }
     }
 
     public func moveQueueItem(from source: IndexSet, to destination: Int) {
@@ -2120,12 +2272,27 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
 
     public func clearQueue() {
         upNextQueue.removeAll()
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
+        }
+    }
+
+    public func jumpToQueueIndex(_ index: Int) {
+        guard upNextQueue.indices.contains(index) else { return }
+        let selected = upNextQueue[index]
+        let remaining = Array(upNextQueue.dropFirst(index + 1))
+        upNextQueue = remaining
+        play(selected, queue: [])
     }
 
     public func toggleShuffle() {
         isShuffled.toggle()
         if isShuffled {
             upNextQueue.shuffle()
+        }
+        syncRemoteCommandCenterStates()
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
         }
     }
 
@@ -2134,6 +2301,10 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         case .off: repeatMode = .all
         case .all: repeatMode = .one
         case .one: repeatMode = .off
+        }
+        syncRemoteCommandCenterStates()
+        if currentTrack != nil {
+            refreshNowPlayingMetadata()
         }
     }
 
@@ -2209,6 +2380,57 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         }
     }
 
+    /// Deterministic 64-bit FNV-1a hash used for `MPMediaItemPropertyPersistentID` so Hyundai AVRCP
+    /// and CarPlay head units always recognize the same track reliably across sessions.
+    nonisolated public static func stablePersistentID(for trackID: String) -> UInt64 {
+        var hash: UInt64 = 14695981039346656037
+        for byte in trackID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return hash == 0 ? 1 : hash
+    }
+
+    /// Builds a complete AVRCP 1.6 / CarPlay / Dynamic Island `nowPlayingInfo` dictionary.
+    /// Sanitizes empty metadata strings for Hyundai head units and NEVER attaches a placeholder artwork.
+    nonisolated public static func buildNowPlayingMetadataDictionary(
+        track: UniversalTrack,
+        effectiveArtwork: MPMediaItemArtwork?,
+        displayElapsed: TimeInterval,
+        displayDuration: TimeInterval,
+        isPlaying: Bool,
+        queueIndex: Int,
+        queueCount: Int
+    ) -> [String: Any] {
+        let safeTitle = track.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AuraMusic" : track.title
+        let safeArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AuraMusic" : track.artist
+        let safeAlbum = track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "AuraMusic" : track.album
+        let trimmedGenre = track.genre?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeGenre = trimmedGenre.isEmpty ? "Music" : trimmedGenre
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: safeTitle,
+            MPMediaItemPropertyArtist: safeArtist,
+            MPMediaItemPropertyAlbumTitle: safeAlbum,
+            MPMediaItemPropertyGenre: safeGenre,
+            MPMediaItemPropertyPersistentID: NSNumber(value: stablePersistentID(for: track.id)),
+            MPNowPlayingInfoPropertyExternalContentIdentifier: track.id,
+            MPNowPlayingInfoPropertyCollectionIdentifier: safeAlbum,
+            MPMediaItemPropertyPlaybackDuration: max(0, displayDuration),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, displayElapsed),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: (track.provider == .radio),
+            MPNowPlayingInfoPropertyPlaybackQueueIndex: max(0, queueIndex),
+            MPNowPlayingInfoPropertyPlaybackQueueCount: max(1, queueCount)
+        ]
+        if let effectiveArtwork {
+            info[MPMediaItemPropertyArtwork] = effectiveArtwork
+        }
+        return info
+    }
+
     private func refreshNowPlayingMetadata() {
         let center = MPNowPlayingInfoCenter.default()
         guard let track = currentTrack else {
@@ -2217,6 +2439,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             lastPublishedArtwork = nil
             center.nowPlayingInfo = nil
             center.playbackState = .stopped
+            syncRemoteCommandCenterStates()
             DynamicIslandNowPlayingCoordinator.shared.updateLiveActivity(
                 track: nil,
                 isPlaying: false,
@@ -2230,39 +2453,41 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         let bounds = displayPlaybackBounds(for: rawDuration)
         let displayDuration = bounds.duration
         let displayElapsed = displayPlaybackTime(rawTime: currentTime, rawDuration: rawDuration)
-
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.artist,
-            MPMediaItemPropertyAlbumTitle: track.album,
-            MPMediaItemPropertyPlaybackDuration: displayDuration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: displayElapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
-            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
-            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPNowPlayingInfoPropertyIsLiveStream: (track.provider == .radio)
-        ]
+        let queueIndex = playbackHistory.count
+        let queueCount = playbackHistory.count + 1 + upNextQueue.count
 
         // Synchronously attach the TRUE original 1:1 square song cover from RAM or local/disk cache (<2ms).
-        // NEVER flash a synthetic pink fallback placeholder in Dynamic Island!
+        // NEVER flash a synthetic pink fallback placeholder in Dynamic Island or car display!
         let effectiveArtURL = PersistenceController.shared.effectiveArtworkURL(for: track) ?? track.artworkURL
+        var resolvedImmediateArtwork: MPMediaItemArtwork? = nil
         var attachedExactArtwork = false
         if let artworkURL = effectiveArtURL,
            let rawImmediate = ArtworkCacheManager.shared.cachedImageSynchronously(for: artworkURL) {
             let squared = Self.squareNowPlayingArtworkImage(from: rawImmediate)
             let mpArtwork = MPMediaItemArtwork(boundsSize: squared.size) { _ in squared }
-            info[MPMediaItemPropertyArtwork] = mpArtwork
+            resolvedImmediateArtwork = mpArtwork
             lastPublishedArtworkTrackID = track.id
             lastPublishedArtworkURLString = artworkURL.absoluteString
             lastPublishedArtwork = mpArtwork
             attachedExactArtwork = true
         } else if lastPublishedArtworkTrackID == track.id, let preserved = lastPublishedArtwork {
-            info[MPMediaItemPropertyArtwork] = preserved
+            resolvedImmediateArtwork = preserved
             attachedExactArtwork = (effectiveArtURL?.absoluteString == lastPublishedArtworkURLString)
         }
 
+        let info = Self.buildNowPlayingMetadataDictionary(
+            track: track,
+            effectiveArtwork: resolvedImmediateArtwork,
+            displayElapsed: displayElapsed,
+            displayDuration: displayDuration,
+            isPlaying: isPlaying,
+            queueIndex: queueIndex,
+            queueCount: queueCount
+        )
+
         center.nowPlayingInfo = info
         center.playbackState = isPlaying ? .playing : .paused
+        syncRemoteCommandCenterStates()
 
         // Sync title, artist, album, and cover into WebKit navigator.mediaSession too so Lock Screen shows AuraMusic's custom photo + ⏮/⏭!
         // NOTE: WebKit blocks raw `file://` URLs inside `https://m.youtube.com`, so custom photos are sent as a 512x512 JPEG `data:` URI!
