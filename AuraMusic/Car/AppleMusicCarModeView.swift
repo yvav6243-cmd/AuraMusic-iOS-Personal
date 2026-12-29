@@ -355,12 +355,14 @@ public struct AppleMusicCarModeView: View {
                 .font(.system(size: 27, weight: .bold))
                 .foregroundStyle(.white)
                 .lineLimit(2)
+                .minimumScaleFactor(0.75)
                 .multilineTextAlignment(alignment == .center ? .center : .leading)
 
             Text(track.artist)
                 .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(.white.opacity(0.78))
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
 
             Text("Трек \(queueIndex) из \(queueCount)")
                 .font(.system(size: 13, weight: .semibold))
@@ -372,6 +374,7 @@ public struct AppleMusicCarModeView: View {
     private func primaryTransportControls(metrics: CarModeLayoutMetrics) -> some View {
         HStack(spacing: metrics.isWidescreen ? 28 : 34) {
             Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 player.skipToPrevious()
             } label: {
                 Image(systemName: "backward.fill")
@@ -384,6 +387,7 @@ public struct AppleMusicCarModeView: View {
             .accessibilityLabel("Предыдущий трек")
 
             Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 player.togglePlayPause()
             } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
@@ -397,6 +401,7 @@ public struct AppleMusicCarModeView: View {
             .accessibilityLabel(player.isPlaying ? "Пауза" : "Воспроизвести")
 
             Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 player.skipToNext()
             } label: {
                 Image(systemName: "forward.fill")

@@ -94,6 +94,7 @@ public enum YouTubeInnertubeAudioResolver {
     public static let tvEmbeddedClientVersion = "2.0"
     public static let tvEmbeddedUserAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
     public static let fastProbeRangeHeader = "bytes=0-1"
+    public static let fastFirstProbeGraceNanoseconds: UInt64 = 300_000_000
 
     private static let fastNetworkSession: URLSession = {
         let config = URLSessionConfiguration.default
@@ -532,8 +533,19 @@ public enum YouTubeInnertubeAudioResolver {
 
             var statuses: [Int: Bool] = [:]
             var resolvedWinner: Int? = nil
+            var graceTimerStarted = false
 
             for await (idx, ok) in group {
+                if idx == -1 {
+                    // Grace window expired after at least one backup candidate succeeded — pick best working immediately!
+                    if let firstWorking = (0..<toProbe.count).first(where: { statuses[$0] == true }) {
+                        resolvedWinner = firstWorking
+                        group.cancelAll()
+                        break
+                    }
+                    continue
+                }
+
                 statuses[idx] = ok
                 // Pick the lowest-index candidate proven reachable once all higher-priority indices have resolved
                 var scan = 0
@@ -548,6 +560,13 @@ public enum YouTubeInnertubeAudioResolver {
                 if resolvedWinner != nil {
                     group.cancelAll()
                     break
+                }
+                if ok && !graceTimerStarted {
+                    graceTimerStarted = true
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: fastFirstProbeGraceNanoseconds)
+                        return (-1, false)
+                    }
                 }
             }
             return (resolvedWinner, statuses)

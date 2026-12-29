@@ -41,12 +41,13 @@ public final class AuraCarPlayTemplateBuilder {
         max(1, CPListTemplate.maximumSectionCount)
     }
 
-    private static func makeSymbolImage(_ symbolName: String, tintColor: UIColor = accentUIColor) -> UIImage {
+    private static func makeSymbolImage(_ symbolName: String, tintColor: UIColor? = nil) -> UIImage {
+        let effectiveTint = tintColor ?? accentUIColor
         let config = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
         let raw = UIImage(systemName: symbolName, withConfiguration: config)
             ?? UIImage(systemName: "music.note", withConfiguration: config)
             ?? UIImage()
-        return raw.withTintColor(tintColor, renderingMode: .alwaysOriginal)
+        return raw.withTintColor(effectiveTint, renderingMode: .alwaysOriginal)
     }
 
     private static func makeListArtwork(for url: URL?, fallbackSymbol: String) -> UIImage {

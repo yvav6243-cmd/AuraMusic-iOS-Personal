@@ -233,8 +233,8 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     private var prewarmNextTrackTask: Task<Void, Never>?
     private var nativeHandoffObservation: NSKeyValueObservation?
 
-    /// Shortened AVPlayer forward buffer duration so streamed tracks start audio in ~0.3–0.8s instead of stalling for 8–12s!
-    public static let fastStreamingForwardBufferDuration: TimeInterval = 2.5
+    /// Shortened AVPlayer forward buffer duration so streamed tracks start audio in ~0.2–0.5s instead of stalling for 8–12s!
+    public static let fastStreamingForwardBufferDuration: TimeInterval = 1.5
     private var attemptedNativeHandoffURLsByVideoID: [String: Set<String>] = [:]
     private var isUserPaused: Bool = false
     private var secondaryAudioWasAlreadySilencedOnBackground: Bool = false
@@ -1027,11 +1027,12 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
     internal func handleSilenceSecondaryAudioHint(
         type: AVAudioSession.SilenceSecondaryAudioHintType,
         at now: TimeInterval = CACurrentMediaTime(),
-        isAppActive: Bool = UIApplication.shared.applicationState == .active
+        isAppActive: Bool? = nil
     ) {
         guard type == .begin else { return }
+        let resolvedActive = isAppActive ?? (UIApplication.shared.applicationState == .active)
         // Protect only against our own foreground WKWebView activating right as a track launches
-        if activeYouTubeVideoID != nil && isAppActive && (now - lastTrackStartWallTime) < 2.5 {
+        if activeYouTubeVideoID != nil && resolvedActive && (now - lastTrackStartWallTime) < 2.5 {
             return
         }
         if isPlaying || isBuffering {
@@ -1504,6 +1505,46 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             return
         }
 
+        // 0ms Synchronous RAM-Cache Fast Path: if a verified non-preview stream is already pre-warmed
+        // in RAM for this track (either directly for YouTube or via cached videoID match for Apple Music/Spotify),
+        // launch native AVPlayer right on frame 0 with zero async Task hop!
+        let cachedDirectVideoID: String? = {
+            if (trackWithCustomArt.provider == .youtubeMusic || trackWithCustomArt.provider == .youtube),
+               !trackWithCustomArt.providerTrackID.isEmpty {
+                return trackWithCustomArt.providerTrackID
+            }
+            if trackWithCustomArt.provider == .appleMusic || trackWithCustomArt.provider == .spotify {
+                return YouTubeInnertubeAudioResolver.cachedMatchedVideoID(forTrackKey: trackWithCustomArt.id)?.videoID
+            }
+            return nil
+        }()
+        if let cachedVid = cachedDirectVideoID,
+           let cachedWinner = YouTubeInnertubeAudioResolver.cachedVerifiedStream(forVideoID: cachedVid),
+           !OfflineDownloadManager.isPreviewOnlyURL(cachedWinner.url) {
+            if cachedWinner.durationSeconds.isFinite && cachedWinner.durationSeconds > self.duration {
+                self.duration = cachedWinner.durationSeconds
+            }
+            let cachedFallbacks = (YouTubeInnertubeAudioResolver.cachedResolvedStreams(forVideoID: cachedVid) ?? [])
+                .filter { $0.url != cachedWinner.url && !OfflineDownloadManager.isPreviewOnlyURL($0.url) }
+            isYouTubeVideoVisible = false
+            startAVPlayer(
+                with: cachedWinner.url,
+                for: trackWithCustomArt,
+                banner: nil,
+                customUserAgent: cachedWinner.headers["User-Agent"] ?? YouTubeInnertubeAudioResolver.androidUserAgent,
+                customHeaders: cachedWinner.headers,
+                youtubeFallbackVideoID: cachedVid,
+                remainingFallbackStreams: YouTubeInnertubeAudioResolver.orderedStreamingCandidates(from: cachedFallbacks)
+            )
+            if trackWithCustomArt.provider == .youtubeMusic || trackWithCustomArt.provider == .youtube {
+                Task {
+                    await self.upgradeToSquareAppleMusicCoverIfNeeded(for: trackWithCustomArt)
+                }
+            }
+            scheduleUpcomingStreamPrewarm()
+            return
+        }
+
         // Keep exclusive `.playback` + `.longFormAudio` active across any async network resolve gap in background
         // so iOS never tears down the Dynamic Island Music session while fetching the next track's stream URL!
         if activeYouTubeVideoID == nil && UIApplication.shared.applicationState != .active {
@@ -1518,67 +1559,82 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         scheduleUpcomingStreamPrewarm()
     }
 
-    /// Silently pre-resolves & caches the verified full-length stream URL for the very next non-downloaded song
-    /// in `upNextQueue` (after a brief 900ms delay so it never competes with the current song's initial buffer).
-    /// Result: tapping Next (⏭) or auto-advancing starts non-downloaded songs nearly instantaneously (~200ms)!
+    /// Silently pre-resolves & caches the verified full-length stream URL AND synchronized lyrics for the next 2 songs
+    /// in `upNextQueue` (after a brief 500ms delay so it never competes with the current song's initial buffer).
+    /// Result: tapping Next (⏭) or auto-advancing starts BOTH music and lyrics nearly instantaneously!
     private func scheduleUpcomingStreamPrewarm() {
         prewarmNextTrackTask?.cancel()
-        guard let nextTrack = upNextQueue.first else { return }
-        if OfflineDownloadManager.shared.completedLocalRelativePath(for: nextTrack) != nil {
-            return
-        }
+        let upcomingTracks = Array(upNextQueue.prefix(2))
+        guard !upcomingTracks.isEmpty else { return }
+
+        let offlinePathsByID = Dictionary(
+            uniqueKeysWithValues: upcomingTracks.map { ($0.id, OfflineDownloadManager.shared.completedLocalRelativePath(for: $0) != nil) }
+        )
 
         let ytMusic = ytMusicProvider
         let ytVideo = ytVideoProvider
         let trackMatcher = matcher
         prewarmNextTrackTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             guard !Task.isCancelled else { return }
 
-            var targetVideoID: String? = nil
-            if (nextTrack.provider == .youtubeMusic || nextTrack.provider == .youtube), !nextTrack.providerTrackID.isEmpty {
-                targetVideoID = nextTrack.providerTrackID
-            } else if nextTrack.provider == .appleMusic || nextTrack.provider == .spotify {
-                if let cached = YouTubeInnertubeAudioResolver.cachedMatchedVideoID(forTrackKey: nextTrack.id) {
-                    targetVideoID = cached.videoID
-                } else {
-                    let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: nextTrack.title, rawArtist: nextTrack.artist)
-                    let query = "\(clean.title) \(clean.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !query.isEmpty {
-                        let songMatches = (try? await ytMusic.searchTracks(query: query, limit: 8)) ?? []
-                        var exact = songMatches.first(where: { !$0.providerTrackID.isEmpty && trackMatcher.isSameSong(nextTrack, $0) })
-                        if exact == nil, !Task.isCancelled {
-                            let videoMatches = (try? await ytVideo.searchTracks(query: query, limit: 6)) ?? []
-                            exact = videoMatches.first(where: { !$0.providerTrackID.isEmpty && trackMatcher.isSameSong(nextTrack, $0) })
-                        }
-                        if let exact {
-                            targetVideoID = exact.providerTrackID
-                            YouTubeInnertubeAudioResolver.storeMatchedVideoID(
-                                exact.providerTrackID,
-                                duration: exact.duration,
-                                forTrackKey: nextTrack.id
-                            )
+            for nextTrack in upcomingTracks {
+                guard !Task.isCancelled else { return }
+
+                // Always pre-warm lyrics into RAM cache even for downloaded offline tracks!
+                Task(priority: .utility) {
+                    await LyricsService.shared.prewarmLyricsIfNeeded(for: nextTrack)
+                }
+
+                if offlinePathsByID[nextTrack.id] == true {
+                    continue
+                }
+
+                var targetVideoID: String? = nil
+                if (nextTrack.provider == .youtubeMusic || nextTrack.provider == .youtube), !nextTrack.providerTrackID.isEmpty {
+                    targetVideoID = nextTrack.providerTrackID
+                } else if nextTrack.provider == .appleMusic || nextTrack.provider == .spotify {
+                    if let cached = YouTubeInnertubeAudioResolver.cachedMatchedVideoID(forTrackKey: nextTrack.id) {
+                        targetVideoID = cached.videoID
+                    } else {
+                        let clean = LyricsService.extractCleanTitleAndArtist(rawTitle: nextTrack.title, rawArtist: nextTrack.artist)
+                        let query = "\(clean.title) \(clean.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !query.isEmpty {
+                            let songMatches = (try? await ytMusic.searchTracks(query: query, limit: 8)) ?? []
+                            var exact = songMatches.first(where: { !$0.providerTrackID.isEmpty && trackMatcher.isSameSong(nextTrack, $0) })
+                            if exact == nil, !Task.isCancelled {
+                                let videoMatches = (try? await ytVideo.searchTracks(query: query, limit: 6)) ?? []
+                                exact = videoMatches.first(where: { !$0.providerTrackID.isEmpty && trackMatcher.isSameSong(nextTrack, $0) })
+                            }
+                            if let exact {
+                                targetVideoID = exact.providerTrackID
+                                YouTubeInnertubeAudioResolver.storeMatchedVideoID(
+                                    exact.providerTrackID,
+                                    duration: exact.duration,
+                                    forTrackKey: nextTrack.id
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            guard !Task.isCancelled, let vid = targetVideoID, !vid.isEmpty else { return }
-            if YouTubeInnertubeAudioResolver.cachedVerifiedStream(forVideoID: vid) != nil {
-                return
-            }
-            let raw = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid, timeoutSeconds: 4.0, fastFirst: true)
-            guard !Task.isCancelled, !raw.isEmpty else { return }
-            let ordered = YouTubeInnertubeAudioResolver.orderedStreamingCandidates(from: raw).filter { stream in
-                stream.durationSeconds <= 0
-                    || OfflineDownloadManager.isFullLengthDurationValid(
-                        actualDuration: stream.durationSeconds,
-                        expectedTrackDuration: nextTrack.duration
-                    )
-            }
-            let working = await YouTubeInnertubeAudioResolver.probeWorkingCandidates(ordered, maxConcurrent: 4, timeoutSeconds: 2.5)
-            if let winner = working.first, !Task.isCancelled {
-                YouTubeInnertubeAudioResolver.storeVerifiedStream(winner, forVideoID: vid)
+                guard !Task.isCancelled, let vid = targetVideoID, !vid.isEmpty else { continue }
+                if YouTubeInnertubeAudioResolver.cachedVerifiedStream(forVideoID: vid) != nil {
+                    continue
+                }
+                let raw = await YouTubeInnertubeAudioResolver.resolvePlayableStreams(videoID: vid, timeoutSeconds: 4.0, fastFirst: true)
+                guard !Task.isCancelled, !raw.isEmpty else { continue }
+                let ordered = YouTubeInnertubeAudioResolver.orderedStreamingCandidates(from: raw).filter { stream in
+                    stream.durationSeconds <= 0
+                        || OfflineDownloadManager.isFullLengthDurationValid(
+                            actualDuration: stream.durationSeconds,
+                            expectedTrackDuration: nextTrack.duration
+                        )
+                }
+                let working = await YouTubeInnertubeAudioResolver.probeWorkingCandidates(ordered, maxConcurrent: 4, timeoutSeconds: 2.5)
+                if let winner = working.first, !Task.isCancelled {
+                    YouTubeInnertubeAudioResolver.storeVerifiedStream(winner, forVideoID: vid)
+                }
             }
         }
     }
@@ -2005,7 +2061,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
                     if !self.isUserPaused {
                         self.isPlaying = true
                         self.configureAudioSession(mixWithWebKit: false)
-                        self.primaryPlayer.play()
+                        self.primaryPlayer.playImmediately(atRate: 1.0)
                     }
                     self.refreshNowPlayingMetadata()
                     self.reassertNowPlayingOwnershipAfterDelay()
@@ -2045,7 +2101,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             }
         }
 
-        primaryPlayer.automaticallyWaitsToMinimizeStalling = true
+        primaryPlayer.automaticallyWaitsToMinimizeStalling = !url.isFileURL
         primaryPlayer.isMuted = false
         primaryPlayer.replaceCurrentItem(with: playerItem)
         #if targetEnvironment(simulator)
@@ -2053,7 +2109,11 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
         #else
         primaryPlayer.volume = 1.0
         #endif
-        primaryPlayer.play()
+        if url.isFileURL {
+            primaryPlayer.playImmediately(atRate: 1.0)
+        } else {
+            primaryPlayer.play()
+        }
 
         isPlaying = true
         isBuffering = false

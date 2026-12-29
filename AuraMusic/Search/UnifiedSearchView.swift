@@ -110,7 +110,11 @@ public final class UnifiedSearchViewModel: ObservableObject {
         async let soundCloudTracksTask: [UniversalTrack] = useSoundCloud ? ((try? await soundCloud.searchTracks(query: trimmed, limit: 15)) ?? []) : []
         async let albumsTask = (try? await apple.searchAlbums(query: trimmed, limit: 14)) ?? []
         async let artistsTask = (try? await apple.searchArtists(query: trimmed, limit: 10)) ?? []
-        async let lyricsTask = (try? await LyricsService.shared.manualLyricsSearch(songTitle: trimmed, artistName: "")) ?? []
+
+        // When not explicitly searching "By Lyrics", kick off lyrics search concurrently and publish tracks immediately!
+        let lyricsBackgroundTask: Task<[LRCLIBEntryDTO], Never> = Task {
+            (try? await LyricsService.shared.manualLyricsSearch(songTitle: trimmed, artistName: "")) ?? []
+        }
 
         let (
             appleTracks,
@@ -120,8 +124,7 @@ public final class UnifiedSearchViewModel: ObservableObject {
             spotifyTracks,
             soundCloudTracks,
             fetchedAlbums,
-            fetchedArtists,
-            fetchedLyrics
+            fetchedArtists
         ) = await (
             appleTracksTask,
             audiusTracksTask,
@@ -130,11 +133,13 @@ public final class UnifiedSearchViewModel: ObservableObject {
             spotifyTracksTask,
             soundCloudTracksTask,
             albumsTask,
-            artistsTask,
-            lyricsTask
+            artistsTask
         )
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            lyricsBackgroundTask.cancel()
+            return
+        }
 
         // Only show songs from providers whose API is actually configured
         var combinedTracks: [UniversalTrack] = []
@@ -149,8 +154,22 @@ public final class UnifiedSearchViewModel: ObservableObject {
         self.groupedTrackResults = matcher.groupMatchingTracks(combinedTracks)
         self.albumResults = fetchedAlbums
         self.artistResults = fetchedArtists
-        self.lyricMatchResults = fetchedLyrics
-        self.isSearching = false
+
+        if selectedScope == .lyrics {
+            let fetchedLyrics = await lyricsBackgroundTask.value
+            guard !Task.isCancelled else { return }
+            self.lyricMatchResults = fetchedLyrics
+            self.isSearching = false
+        } else {
+            self.isSearching = false
+            Task { @MainActor [weak self] in
+                let fetchedLyrics = await lyricsBackgroundTask.value
+                guard let self, !Task.isCancelled else { return }
+                if self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                    self.lyricMatchResults = fetchedLyrics
+                }
+            }
+        }
     }
 }
 

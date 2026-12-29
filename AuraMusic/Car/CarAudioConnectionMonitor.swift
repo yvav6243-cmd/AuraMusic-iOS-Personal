@@ -378,9 +378,10 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     public func evaluateAudioRoute(
         outputs: [CarAudioRouteDescriptor],
         reason: AVAudioSession.RouteChangeReason = .newDeviceAvailable,
-        isAppActive: Bool = UIApplication.shared.applicationState == .active,
+        isAppActive: Bool? = nil,
         notifyPlayerEngine: Bool = true
     ) {
+        let resolvedAppActive = isAppActive ?? (UIApplication.shared.applicationState == .active)
         lastKnownOutputs = outputs
         let wasCarConnected = isCarConnected
         let classification = Self.classifyRoute(
@@ -419,7 +420,7 @@ public final class CarAudioConnectionMonitor: ObservableObject {
                     shouldAutoResume: autoResumeOnCarBluetooth
                 )
             }
-            if autoLaunchCarModeOnCarBluetooth && isAppActive && !isCarPlayConnected {
+            if autoLaunchCarModeOnCarBluetooth && resolvedAppActive && !isCarPlayConnected {
                 wasAutoPresentedCarMode = true
                 isCarModePresented = true
                 showCarConnectedBanner = false

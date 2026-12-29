@@ -504,9 +504,55 @@ public final class LyricsService: ObservableObject {
     private let session: URLSession
     private var loadedTrackID: String?
     private var activeRequestID = UUID()
+    private var ramDocumentCache: [String: TrackLyricsDocument] = [:]
+    private var ramDocumentOrder: [String] = []
+    private let maxRAMCacheEntries = 64
 
-    private init(session: URLSession = .shared) {
-        self.session = session
+    private static let fastLyricsSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 7.0
+        return URLSession(configuration: config)
+    }()
+
+    private init(session: URLSession? = nil) {
+        self.session = session ?? Self.fastLyricsSession
+    }
+
+    // MARK: - Bounded In-Memory RAM Lyrics Cache (0ms Instant Switching)
+
+    public func cachedRAMDocument(for cacheKey: String) -> TrackLyricsDocument? {
+        guard let doc = ramDocumentCache[cacheKey] else { return nil }
+        if let idx = ramDocumentOrder.firstIndex(of: cacheKey) {
+            ramDocumentOrder.remove(at: idx)
+            ramDocumentOrder.append(cacheKey)
+        }
+        return doc
+    }
+
+    public func storeRAMDocument(_ doc: TrackLyricsDocument, for cacheKey: String) {
+        guard !cacheKey.isEmpty else { return }
+        ramDocumentCache[cacheKey] = doc
+        if let idx = ramDocumentOrder.firstIndex(of: cacheKey) {
+            ramDocumentOrder.remove(at: idx)
+        }
+        ramDocumentOrder.append(cacheKey)
+        while ramDocumentOrder.count > maxRAMCacheEntries {
+            let evicted = ramDocumentOrder.removeFirst()
+            ramDocumentCache.removeValue(forKey: evicted)
+        }
+    }
+
+    public func invalidateRAMDocument(for cacheKey: String) {
+        ramDocumentCache.removeValue(forKey: cacheKey)
+        ramDocumentOrder.removeAll { $0 == cacheKey }
+    }
+
+    public func clearRAMCacheForTesting() {
+        ramDocumentCache.removeAll()
+        ramDocumentOrder.removeAll()
     }
 
     /// Returns the currently active synchronized lyric line for live preview on the Apple Music player card
@@ -638,18 +684,25 @@ public final class LyricsService: ObservableObject {
             syncedLRC: syncedLRC,
             plainLyrics: plain.isEmpty ? nil : plain
         )
-        let doc = buildDocument(
+        if let doc = buildDocument(
             title: track.title,
             artist: track.artist,
             syncedLRC: syncedLRC,
             plainLyrics: plain.isEmpty ? nil : plain,
             trackDuration: track.duration,
             includeIntroDots: false
-        )
-        if loadedTrackID == track.id {
-            self.customDocument = doc
+        ) {
+            storeRAMDocument(doc, for: key)
+            if loadedTrackID == track.id {
+                self.customDocument = doc
+            }
+            return doc
         }
-        return doc
+        invalidateRAMDocument(for: key)
+        if loadedTrackID == track.id {
+            self.customDocument = nil
+        }
+        return nil
     }
 
     public func deleteCustomLyrics(for track: UniversalTrack) {
@@ -664,6 +717,7 @@ public final class LyricsService: ObservableObject {
             }
             try? context.save()
         }
+        invalidateRAMDocument(for: key)
         if loadedTrackID == track.id {
             self.customDocument = nil
         }
@@ -680,6 +734,32 @@ public final class LyricsService: ObservableObject {
         return !(cached.syncedLRC ?? "").isEmpty || !(cached.plainLyrics ?? "").isEmpty
     }
 
+    /// Silently warms the in-memory RAM lyrics cache (and SwiftData offline cache if needed)
+    /// for upcoming queue tracks so tapping Next shows lyrics on frame 0 with zero loading spinner.
+    public func prewarmLyricsIfNeeded(for track: UniversalTrack) async {
+        let cacheKey = Self.lyricsCacheKey(for: track)
+        if cachedRAMDocument(for: cacheKey) != nil {
+            return
+        }
+        let context = PersistenceController.shared.context
+        let descriptor = FetchDescriptor<PersistedCachedLyricsEntity>(
+            predicate: #Predicate { $0.cacheKey == cacheKey }
+        )
+        if let existing = try? context.fetch(descriptor).first,
+           !(existing.syncedLRC ?? "").isEmpty,
+           let doc = buildDocument(
+               title: track.title,
+               artist: track.artist,
+               syncedLRC: existing.syncedLRC,
+               plainLyrics: existing.plainLyrics,
+               trackDuration: track.duration
+           ) {
+            storeRAMDocument(doc, for: cacheKey)
+            return
+        }
+        _ = await prefetchAndCacheLyrics(for: track)
+    }
+
     /// Downloads & persists synchronized lyrics alongside offline audio tracks / playlists WITHOUT disturbing the currently playing lyrics view!
     @discardableResult
     public func prefetchAndCacheLyrics(for track: UniversalTrack) async -> Bool {
@@ -690,6 +770,15 @@ public final class LyricsService: ObservableObject {
         )
         if let existing = try? context.fetch(descriptor).first,
            !(existing.syncedLRC ?? "").isEmpty {
+            if let doc = buildDocument(
+                title: track.title,
+                artist: track.artist,
+                syncedLRC: existing.syncedLRC,
+                plainLyrics: existing.plainLyrics,
+                trackDuration: track.duration
+            ) {
+                storeRAMDocument(doc, for: cacheKey)
+            }
             return true
         }
 
@@ -701,16 +790,19 @@ public final class LyricsService: ObservableObject {
                 syncedLRC: bestDTO.syncedLyrics,
                 plainLyrics: bestDTO.plainLyrics
             )
-            // If this track is currently active on screen and had no lyrics yet, display them immediately
-            if loadedTrackID == track.id && currentDocument == nil {
-                self.currentDocument = buildDocument(
-                    title: track.title,
-                    artist: track.artist,
-                    syncedLRC: bestDTO.syncedLyrics,
-                    plainLyrics: bestDTO.plainLyrics,
-                    trackDuration: track.duration
-                )
-                self.errorMessage = nil
+            if let builtDoc = buildDocument(
+                title: track.title,
+                artist: track.artist,
+                syncedLRC: bestDTO.syncedLyrics,
+                plainLyrics: bestDTO.plainLyrics,
+                trackDuration: track.duration
+            ) {
+                storeRAMDocument(builtDoc, for: cacheKey)
+                // If this track is currently active on screen and had no lyrics yet, display them immediately
+                if loadedTrackID == track.id && currentDocument == nil {
+                    self.currentDocument = builtDoc
+                    self.errorMessage = nil
+                }
             }
             return true
         }
@@ -737,11 +829,21 @@ public final class LyricsService: ObservableObject {
             return
         }
 
-        let requestID = UUID()
-        activeRequestID = requestID
-
         let (parsedTitle, _) = Self.extractCleanTitleAndArtist(rawTitle: track.title, rawArtist: track.artist)
         let cacheKey = Self.lyricsCacheKey(for: track)
+
+        // 0ms Instant RAM Cache Hit — bypass SwiftData fetch & loading spinner completely!
+        if !forceReload, let ramDoc = cachedRAMDocument(for: cacheKey) {
+            activeRequestID = UUID()
+            self.currentDocument = ramDoc
+            self.loadedTrackID = track.id
+            self.errorMessage = nil
+            self.isLoading = false
+            return
+        }
+
+        let requestID = UUID()
+        activeRequestID = requestID
 
         isLoading = true
         errorMessage = nil
@@ -755,19 +857,22 @@ public final class LyricsService: ObservableObject {
         if let cached = cachedEntity,
            !(cached.syncedLRC ?? "").isEmpty {
             guard activeRequestID == requestID else { return }
-            self.currentDocument = buildDocument(
+            if let doc = buildDocument(
                 title: track.title,
                 artist: track.artist,
                 syncedLRC: cached.syncedLRC,
                 plainLyrics: cached.plainLyrics,
                 trackDuration: track.duration
-            )
+            ) {
+                storeRAMDocument(doc, for: cacheKey)
+                self.currentDocument = doc
+            }
             self.loadedTrackID = track.id
             self.isLoading = false
             return
         }
 
-        // 2. Parallel 6-provider remote lookup
+        // 2. Fast-first parallel 6-provider remote lookup
         if let bestDTO = await fetchBestRemoteLyricsCandidate(for: track) {
             guard activeRequestID == requestID else { return }
             cacheLyrics(
@@ -777,13 +882,16 @@ public final class LyricsService: ObservableObject {
                 syncedLRC: bestDTO.syncedLyrics,
                 plainLyrics: bestDTO.plainLyrics
             )
-            self.currentDocument = buildDocument(
+            if let doc = buildDocument(
                 title: track.title,
                 artist: track.artist,
                 syncedLRC: bestDTO.syncedLyrics,
                 plainLyrics: bestDTO.plainLyrics,
                 trackDuration: track.duration
-            )
+            ) {
+                storeRAMDocument(doc, for: cacheKey)
+                self.currentDocument = doc
+            }
             self.loadedTrackID = track.id
             self.isLoading = false
             return
@@ -792,13 +900,16 @@ public final class LyricsService: ObservableObject {
         // 3. Offline Airplane Mode fallback: if plain lyrics were cached locally with the downloaded song, display them cleanly!
         if let cached = cachedEntity, !(cached.plainLyrics ?? "").isEmpty {
             guard activeRequestID == requestID else { return }
-            self.currentDocument = buildDocument(
+            if let doc = buildDocument(
                 title: track.title,
                 artist: track.artist,
                 syncedLRC: nil,
                 plainLyrics: cached.plainLyrics,
                 trackDuration: track.duration
-            )
+            ) {
+                storeRAMDocument(doc, for: cacheKey)
+                self.currentDocument = doc
+            }
             self.loadedTrackID = track.id
             self.isLoading = false
             return
@@ -820,7 +931,8 @@ public final class LyricsService: ObservableObject {
 
         var allCandidates: [LRCLIBEntryDTO] = []
 
-        // Wave 1: Fire YouTube Music (exact videoId), LRCLIB, QQ Music, and NetEase Cloud Music in parallel!
+        // Wave 1: Race YouTube Music (exact videoId), LRCLIB (exact + search in parallel), QQ Music, and NetEase!
+        // As soon as ANY provider returns a high-confidence original-language synced LRC, cancel stalled peers immediately!
         let primaryQuery = "\(parsedTitle) \(parsedArtist)".trimmingCharacters(in: .whitespacesAndNewlines)
         let wave1Results: [LRCLIBEntryDTO] = await withTaskGroup(of: [LRCLIBEntryDTO].self) { group in
             if let vid = youtubeVideoID, !vid.isEmpty {
@@ -838,22 +950,23 @@ public final class LyricsService: ObservableObject {
             }
 
             group.addTask {
+                async let exactTask = try? self.fetchExactLRCLIB(title: parsedTitle, artist: parsedArtist, album: track.album, duration: track.duration)
+                async let searchTask = try? self.searchLRCLIB(title: parsedTitle, artist: parsedArtist)
+                let (exact, search1) = await (exactTask, searchTask)
                 var list: [LRCLIBEntryDTO] = []
-                if let exact = try? await self.fetchExactLRCLIB(title: parsedTitle, artist: parsedArtist, album: track.album, duration: track.duration) {
-                    list.append(exact)
-                }
-                if let search1 = try? await self.searchLRCLIB(title: parsedTitle, artist: parsedArtist) {
-                    list.append(contentsOf: search1)
-                }
-                if let search2 = try? await self.searchLRCLIB(title: parsedTitle, artist: "") {
-                    list.append(contentsOf: search2)
+                if let exact { list.append(exact) }
+                if let search1 { list.append(contentsOf: search1) }
+                if !list.contains(where: { !($0.syncedLyrics ?? "").isEmpty }) && !Task.isCancelled {
+                    if let search2 = try? await self.searchLRCLIB(title: parsedTitle, artist: "") {
+                        list.append(contentsOf: search2)
+                    }
                 }
                 return list
             }
 
             group.addTask {
                 var qqList = await self.fetchQQMusicLyrics(query: primaryQuery, targetDuration: track.duration)
-                if qqList.isEmpty && !parsedTitle.isEmpty && primaryQuery != parsedTitle {
+                if qqList.isEmpty && !parsedTitle.isEmpty && primaryQuery != parsedTitle && !Task.isCancelled {
                     qqList = await self.fetchQQMusicLyrics(query: parsedTitle, targetDuration: track.duration)
                 }
                 return qqList
@@ -861,7 +974,7 @@ public final class LyricsService: ObservableObject {
 
             group.addTask {
                 var neList = await self.fetchNetEaseLyrics(query: primaryQuery, targetDuration: track.duration)
-                if neList.isEmpty && !parsedTitle.isEmpty && primaryQuery != parsedTitle {
+                if neList.isEmpty && !parsedTitle.isEmpty && primaryQuery != parsedTitle && !Task.isCancelled {
                     neList = await self.fetchNetEaseLyrics(query: parsedTitle, targetDuration: track.duration)
                 }
                 return neList
@@ -869,7 +982,24 @@ public final class LyricsService: ObservableObject {
 
             var merged: [LRCLIBEntryDTO] = []
             for await batch in group {
+                guard !batch.isEmpty else { continue }
                 merged.append(contentsOf: batch)
+                if let earlyBest = Self.selectBestOriginalLanguageCandidate(
+                    from: merged,
+                    referenceText: referenceScriptText,
+                    targetTitle: parsedTitle,
+                    targetArtist: parsedArtist,
+                    targetDuration: track.duration
+                ), Self.isHighConfidenceSyncedCandidate(
+                    earlyBest,
+                    referenceText: referenceScriptText,
+                    targetTitle: parsedTitle,
+                    targetArtist: parsedArtist,
+                    targetDuration: track.duration
+                ) {
+                    group.cancelAll()
+                    return merged
+                }
             }
             return merged
         }
@@ -1054,6 +1184,64 @@ public final class LyricsService: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return (finalTitle.isEmpty ? rawTitle : finalTitle, finalArtist.isEmpty ? rawArtist : finalArtist)
+    }
+
+    /// Fast-first early-exit gate for Wave 1 lyrics racing: returns `true` ONLY when a candidate is
+    /// time-synchronized, matches the song's original language/script, is NOT a translation/romanization,
+    /// and strongly matches the target title, version qualifiers, artist, and duration.
+    nonisolated public static func isHighConfidenceSyncedCandidate(
+        _ candidate: LRCLIBEntryDTO,
+        referenceText: String,
+        targetTitle: String,
+        targetArtist: String,
+        targetDuration: TimeInterval
+    ) -> Bool {
+        guard let synced = candidate.syncedLyrics?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !synced.isEmpty else {
+            return false
+        }
+        if synced.count < 80 && (synced.contains("纯音乐，请欣赏") || synced.contains("此歌曲为没有填词的纯音乐")) {
+            return false
+        }
+        let metaSample = "\(candidate.trackName) \(candidate.albumName ?? "")"
+        if metaSample.range(of: "translation|translated|romanized|romaji|pinyin|перевод|english ver", options: [.regularExpression, .caseInsensitive]) != nil {
+            return false
+        }
+
+        let expectsCyrillic = containsScript(referenceText, pattern: "\\p{Cyrillic}")
+        let expectsJapanese = containsScript(referenceText, pattern: "[\\p{Hiragana}\\p{Katakana}]")
+        let expectsKorean = containsScript(referenceText, pattern: "\\p{Hangul}")
+        let expectsChinese = !expectsJapanese && containsScript(referenceText, pattern: "\\p{Han}")
+
+        if expectsCyrillic && !containsScript(synced, pattern: "\\p{Cyrillic}") { return false }
+        if expectsJapanese && !containsScript(synced, pattern: "[\\p{Hiragana}\\p{Katakana}]") { return false }
+        if expectsKorean && !containsScript(synced, pattern: "\\p{Hangul}") { return false }
+        if expectsChinese && !containsScript(synced, pattern: "\\p{Han}") { return false }
+
+        if candidate.albumName == "YouTube Music Synced" {
+            return true
+        }
+
+        let normTargetTitle = TrackMatchingEngine.normalizeTitle(targetTitle, strippingArtist: targetArtist)
+        let normCandidateTitle = TrackMatchingEngine.normalizeTitle(candidate.trackName, strippingArtist: candidate.artistName)
+        guard !normTargetTitle.isEmpty, normCandidateTitle == normTargetTitle else {
+            return false
+        }
+        guard TrackMatchingEngine.versionQualifiers(of: candidate.trackName) == TrackMatchingEngine.versionQualifiers(of: targetTitle) else {
+            return false
+        }
+
+        let normTargetArtist = targetArtist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normTargetArtist.isEmpty && !normTargetArtist.contains("youtube") && !normTargetArtist.contains("music") {
+            let sim = TrackMatchingEngine.artistSimilarity(candidate.artistName, targetArtist)
+            guard sim >= 0.45 else { return false }
+        }
+
+        if targetDuration > 20, let candDur = candidate.duration, candDur > 20 {
+            guard abs(targetDuration - candDur) <= 15 else { return false }
+        }
+
+        return true
     }
 
     /// Selects the best lyric entry while strictly preserving the song's original language (including Chinese, Russian, Japanese, Korean)
@@ -1362,7 +1550,7 @@ public final class LyricsService: ObservableObject {
         ]
         guard let searchURL = searchComp.url else { return [] }
         var searchReq = URLRequest(url: searchURL)
-        searchReq.timeoutInterval = 6
+        searchReq.timeoutInterval = 3.0
         searchReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         searchReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
@@ -1375,48 +1563,55 @@ public final class LyricsService: ObservableObject {
             return []
         }
 
-        var results: [LRCLIBEntryDTO] = []
-        for song in list.prefix(3) {
-            guard let mid = song["songmid"] as? String, !mid.isEmpty else { continue }
-            let songName = Self.decodeLyricsHTMLEntities((song["songname"] as? String) ?? trimmed)
-            let singers = (song["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""
-            let albumName = Self.decodeLyricsHTMLEntities((song["albumname"] as? String) ?? "QQ Music")
-            let interval = (song["interval"] as? Double) ?? Double((song["interval"] as? Int) ?? 0)
+        let topSongs = Array(list.prefix(2))
+        let sessionRef = session
+        return await withTaskGroup(of: LRCLIBEntryDTO?.self) { group in
+            for song in topSongs {
+                group.addTask {
+                    guard let mid = song["songmid"] as? String, !mid.isEmpty else { return nil }
+                    let songName = Self.decodeLyricsHTMLEntities((song["songname"] as? String) ?? trimmed)
+                    let singers = (song["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""
+                    let albumName = Self.decodeLyricsHTMLEntities((song["albumname"] as? String) ?? "QQ Music")
+                    let interval = (song["interval"] as? Double) ?? Double((song["interval"] as? Int) ?? 0)
 
-            var lrcComp = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
-            lrcComp.queryItems = [
-                URLQueryItem(name: "songmid", value: mid),
-                URLQueryItem(name: "format", value: "json"),
-                URLQueryItem(name: "nobase64", value: "1")
-            ]
-            guard let lrcURL = lrcComp.url else { continue }
-            var lrcReq = URLRequest(url: lrcURL)
-            lrcReq.timeoutInterval = 5
-            lrcReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            lrcReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+                    var lrcComp = URLComponents(string: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")!
+                    lrcComp.queryItems = [
+                        URLQueryItem(name: "songmid", value: mid),
+                        URLQueryItem(name: "format", value: "json"),
+                        URLQueryItem(name: "nobase64", value: "1")
+                    ]
+                    guard let lrcURL = lrcComp.url else { return nil }
+                    var lrcReq = URLRequest(url: lrcURL)
+                    lrcReq.timeoutInterval = 3.0
+                    lrcReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+                    lrcReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
-            guard let (lData, lResp) = try? await session.data(for: lrcReq),
-                  let lHttp = lResp as? HTTPURLResponse, (200..<300).contains(lHttp.statusCode),
-                  let lJson = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
-                  let rawLyric = lJson["lyric"] as? String, !rawLyric.isEmpty else {
-                continue
+                    guard let (lData, lResp) = try? await sessionRef.data(for: lrcReq),
+                          let lHttp = lResp as? HTTPURLResponse, (200..<300).contains(lHttp.statusCode),
+                          let lJson = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
+                          let rawLyric = lJson["lyric"] as? String, !rawLyric.isEmpty else {
+                        return nil
+                    }
+                    let decodedLRC = Self.decodeLyricsHTMLEntities(rawLyric)
+                    let isSynced = decodedLRC.range(of: "\\[\\d{1,3}:\\d{2}", options: .regularExpression) != nil
+                    return LRCLIBEntryDTO(
+                        id: abs("qq_\(mid)".hashValue) % 800_000 + 1_100_000,
+                        trackName: songName,
+                        artistName: singers,
+                        albumName: albumName.isEmpty ? "QQ Music" : albumName,
+                        duration: interval > 10 ? interval : targetDuration,
+                        instrumental: false,
+                        plainLyrics: isSynced ? nil : decodedLRC,
+                        syncedLyrics: isSynced ? decodedLRC : nil
+                    )
+                }
             }
-            let decodedLRC = Self.decodeLyricsHTMLEntities(rawLyric)
-            let isSynced = decodedLRC.range(of: "\\[\\d{1,3}:\\d{2}", options: .regularExpression) != nil
-            results.append(
-                LRCLIBEntryDTO(
-                    id: abs("qq_\(mid)".hashValue) % 800_000 + 1_100_000,
-                    trackName: songName,
-                    artistName: singers,
-                    albumName: albumName.isEmpty ? "QQ Music" : albumName,
-                    duration: interval > 10 ? interval : targetDuration,
-                    instrumental: false,
-                    plainLyrics: isSynced ? nil : decodedLRC,
-                    syncedLyrics: isSynced ? decodedLRC : nil
-                )
-            )
+            var results: [LRCLIBEntryDTO] = []
+            for await item in group {
+                if let item { results.append(item) }
+            }
+            return results
         }
-        return results
     }
 
     // MARK: - Provider 3: NetEase Cloud Music Synced LRC (Huge Chinese, Douyin, J-Pop, K-Pop & Russian Catalog!)
@@ -1430,7 +1625,7 @@ public final class LyricsService: ObservableObject {
 
         var searchReq = URLRequest(url: searchURL)
         searchReq.httpMethod = "POST"
-        searchReq.timeoutInterval = 6
+        searchReq.timeoutInterval = 3.0
         searchReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         searchReq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         searchReq.setValue("appver=2.0.2;", forHTTPHeaderField: "Cookie")
@@ -1448,46 +1643,53 @@ public final class LyricsService: ObservableObject {
             return []
         }
 
-        var results: [LRCLIBEntryDTO] = []
-        for song in songs.prefix(3) {
-            guard let songID = song["id"] as? Int else { continue }
-            let songName = (song["name"] as? String) ?? trimmed
-            let artists = (song["ar"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""
-            let albumName = ((song["al"] as? [String: Any])?["name"] as? String) ?? "NetEase Music"
-            let dtMs = (song["dt"] as? Double) ?? Double((song["dt"] as? Int) ?? 0)
-            let songDur = dtMs > 10_000 ? (dtMs / 1000.0) : targetDuration
+        let topSongs = Array(songs.prefix(2))
+        let sessionRef = session
+        return await withTaskGroup(of: LRCLIBEntryDTO?.self) { group in
+            for song in topSongs {
+                group.addTask {
+                    guard let songID = song["id"] as? Int else { return nil }
+                    let songName = (song["name"] as? String) ?? trimmed
+                    let artists = (song["ar"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""
+                    let albumName = ((song["al"] as? [String: Any])?["name"] as? String) ?? "NetEase Music"
+                    let dtMs = (song["dt"] as? Double) ?? Double((song["dt"] as? Int) ?? 0)
+                    let songDur = dtMs > 10_000 ? (dtMs / 1000.0) : targetDuration
 
-            guard let lrcURL = URL(string: "https://music.163.com/api/song/lyric?id=\(songID)&lv=1&kv=1&tv=-1") else {
-                continue
-            }
-            var lrcReq = URLRequest(url: lrcURL)
-            lrcReq.timeoutInterval = 5
-            lrcReq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-            lrcReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+                    guard let lrcURL = URL(string: "https://music.163.com/api/song/lyric?id=\(songID)&lv=1&kv=1&tv=-1") else {
+                        return nil
+                    }
+                    var lrcReq = URLRequest(url: lrcURL)
+                    lrcReq.timeoutInterval = 3.0
+                    lrcReq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+                    lrcReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
-            guard let (lData, lResp) = try? await session.data(for: lrcReq),
-                  let lHttp = lResp as? HTTPURLResponse, (200..<300).contains(lHttp.statusCode),
-                  let lJson = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
-                  let lrcDict = lJson["lrc"] as? [String: Any],
-                  let rawLyric = lrcDict["lyric"] as? String,
-                  !rawLyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
+                    guard let (lData, lResp) = try? await sessionRef.data(for: lrcReq),
+                          let lHttp = lResp as? HTTPURLResponse, (200..<300).contains(lHttp.statusCode),
+                          let lJson = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
+                          let lrcDict = lJson["lrc"] as? [String: Any],
+                          let rawLyric = lrcDict["lyric"] as? String,
+                          !rawLyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return nil
+                    }
+                    let isSynced = rawLyric.range(of: "\\[\\d{1,3}:\\d{2}", options: .regularExpression) != nil
+                    return LRCLIBEntryDTO(
+                        id: abs("ne_\(songID)".hashValue) % 800_000 + 2_100_000,
+                        trackName: songName,
+                        artistName: artists,
+                        albumName: albumName,
+                        duration: songDur,
+                        instrumental: false,
+                        plainLyrics: isSynced ? nil : rawLyric,
+                        syncedLyrics: isSynced ? rawLyric : nil
+                    )
+                }
             }
-            let isSynced = rawLyric.range(of: "\\[\\d{1,3}:\\d{2}", options: .regularExpression) != nil
-            results.append(
-                LRCLIBEntryDTO(
-                    id: abs("ne_\(songID)".hashValue) % 800_000 + 2_100_000,
-                    trackName: songName,
-                    artistName: artists,
-                    albumName: albumName,
-                    duration: songDur,
-                    instrumental: false,
-                    plainLyrics: isSynced ? nil : rawLyric,
-                    syncedLyrics: isSynced ? rawLyric : nil
-                )
-            )
+            var results: [LRCLIBEntryDTO] = []
+            for await item in group {
+                if let item { results.append(item) }
+            }
+            return results
         }
-        return results
     }
 
     // MARK: - Provider 4: Kugou Music Synced LRC (Douyin / Viral Chinese & Indie Backup)
@@ -1637,13 +1839,18 @@ public final class LyricsService: ObservableObject {
             syncedLRC: dto.syncedLyrics,
             plainLyrics: dto.plainLyrics
         )
-        self.currentDocument = buildDocument(
+        if let doc = buildDocument(
             title: track.title,
             artist: track.artist,
             syncedLRC: dto.syncedLyrics,
             plainLyrics: dto.plainLyrics,
             trackDuration: track.duration
-        )
+        ) {
+            storeRAMDocument(doc, for: cacheKey)
+            self.currentDocument = doc
+        } else {
+            self.currentDocument = nil
+        }
         self.loadedTrackID = track.id
         self.errorMessage = nil
         setPreferredLyricsMode(.standard, for: track)
@@ -1664,6 +1871,7 @@ public final class LyricsService: ObservableObject {
         components.queryItems = items
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url)
+        request.timeoutInterval = 3.0
         request.setValue("AuraMusic iOS/1.1 (https://auramusic.local)", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
@@ -1679,6 +1887,7 @@ public final class LyricsService: ObservableObject {
         components.queryItems = [URLQueryItem(name: "q", value: query)]
         guard let url = components.url else { return [] }
         var request = URLRequest(url: url)
+        request.timeoutInterval = 3.0
         request.setValue("AuraMusic iOS/1.1 (https://auramusic.local)", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
