@@ -56,14 +56,14 @@ public final class CarAudioConnectionMonitor: ObservableObject {
         static let customCarDeviceNames = "aura.car.customDeviceNames.v1"
     }
 
-    private static let hyundaiGroupKeywords: [String] = [
+    nonisolated private static let hyundaiGroupKeywords: [String] = [
         "hyundai", "elantra", "sonata", "tucson", "santa fe", "santafe",
         "creta", "solaris", "palisade", "kona", "ioniq", "accent",
         "venue", "bayon", "staria", "veloster", "avante", "grandeur",
         "azera", "i20", "i30", "i40", "genesis", "kia", "bluelink", "ccnc"
     ]
 
-    private static let genericCarKeywords: [String] = [
+    nonisolated private static let genericCarKeywords: [String] = [
         "car", "auto", "handsfree", "hands-free", "carplay", "my car",
         "bt audio", "car kit", "multimedia", "headunit", "head unit",
         "uconnect", "mmi", "mbux", "idrive", "toyota", "honda", "bmw",
@@ -72,7 +72,7 @@ public final class CarAudioConnectionMonitor: ObservableObject {
         "geely", "chery", "haval", "changan"
     ]
 
-    private static let bluetoothPortTypes: Set<String> = [
+    nonisolated private static let bluetoothPortTypes: Set<String> = [
         AVAudioSession.Port.bluetoothA2DP.rawValue,
         AVAudioSession.Port.bluetoothHFP.rawValue,
         AVAudioSession.Port.bluetoothLE.rawValue

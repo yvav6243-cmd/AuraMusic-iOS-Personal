@@ -469,7 +469,7 @@ final class AuraMusicPersonaUsabilityAuditTests: XCTestCase {
     func testPersonaGroup10_ChaosStressEdgeCasesAndBundleIntegrity() throws {
         // #91–#93 Extreme metadata (empty, emoji, 200-char string, NaN/negative timings) sanitized for Hyundai AVRCP
         let longTitle = String(repeating: "А", count: 200)
-        let longTrack = makeTrack(id: "CHAOS_91", title: longTitle, artist: "🚗🎶", album: "", genre: "   ", duration: -99)
+        let longTrack = makeTrack(id: "CHAOS_91", title: longTitle, artist: "🚗🎶", album: "", duration: -99, genre: "   ")
         let dict = UniversalAudioPlayerEngine.buildNowPlayingMetadataDictionary(
             track: longTrack,
             effectiveArtwork: nil,
@@ -500,7 +500,7 @@ final class AuraMusicPersonaUsabilityAuditTests: XCTestCase {
         XCTAssertLessThanOrEqual(clamped.sections.reduce(0) { $0 + $1.items.count }, AuraCarPlayTemplateBuilder.maxListItemCount)
 
         // #96 Live radio metadata flags IsLiveStream = true
-        let radio = makeTrack(id: "RADIO_96", provider: .radio, duration: 0)
+        let radio = makeTrack(id: "RADIO_96", duration: 0, provider: .radio)
         let radioDict = UniversalAudioPlayerEngine.buildNowPlayingMetadataDictionary(
             track: radio, effectiveArtwork: nil, displayElapsed: 0, displayDuration: 0, isPlaying: true, queueIndex: 0, queueCount: 1
         )
