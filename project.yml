@@ -28,9 +28,8 @@ targets:
           - "Info.plist"
           - "Resources/PrivacyInfo.xcprivacy"
           - "Resources/AuraMusicCarPlay.entitlements"
-    resources:
-      - path: AuraMusic/Resources/Assets.xcassets
       - path: AuraMusic/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.personal.auramusic.player
