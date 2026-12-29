@@ -511,15 +511,15 @@ public final class AuraCarPlayTemplateBuilder {
         onRepeat: @escaping () -> Void,
         onFavorite: @escaping () -> Void
     ) -> [CPNowPlayingButton] {
+        // CarPlay derives Shuffle and Repeat visual state automatically from MPRemoteCommandCenter.shared()
+        // and ignores manual `isSelected` assignments on these two system button subclasses.
         let shuffleButton = CPNowPlayingShuffleButton { _ in
             onShuffle()
         }
-        shuffleButton.isSelected = isShuffled
 
         let repeatButton = CPNowPlayingRepeatButton { _ in
             onRepeat()
         }
-        repeatButton.isSelected = (repeatMode != .off)
 
         let starSymbol = isFavorite ? "star.fill" : "star"
         let starTint = isFavorite ? accentUIColor : UIColor.white

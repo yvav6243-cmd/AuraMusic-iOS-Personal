@@ -555,11 +555,21 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
         )
         XCTAssertEqual(buttons.count, 3)
         XCTAssertTrue(buttons[0] is CPNowPlayingShuffleButton)
-        XCTAssertTrue(buttons[0].isSelected)
+        XCTAssertTrue(buttons[0].isEnabled)
         XCTAssertTrue(buttons[1] is CPNowPlayingRepeatButton)
-        XCTAssertTrue(buttons[1].isSelected)
+        XCTAssertTrue(buttons[1].isEnabled)
         XCTAssertTrue(buttons[2] is CPNowPlayingImageButton)
         XCTAssertTrue(buttons[2].isSelected)
+
+        let inactiveButtons = AuraCarPlayTemplateBuilder.buildNowPlayingButtons(
+            isShuffled: false,
+            repeatMode: .off,
+            isFavorite: false,
+            onShuffle: {},
+            onRepeat: {},
+            onFavorite: {}
+        )
+        XCTAssertFalse(inactiveButtons[2].isSelected)
 
         AuraCarPlayTemplateBuilder.configureSharedNowPlayingTemplate(
             observer: nil,
