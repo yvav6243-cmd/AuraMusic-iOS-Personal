@@ -221,7 +221,7 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
         XCTAssertEqual(dict[MPMediaItemPropertyGenre] as? String, "Synth-Pop")
         XCTAssertEqual((dict[MPMediaItemPropertyPersistentID] as? NSNumber)?.uint64Value, id1)
         XCTAssertEqual(dict[MPNowPlayingInfoPropertyExternalContentIdentifier] as? String, track.id)
-        XCTAssertEqual(dict[MPNowPlayingInfoPropertyCollectionIdentifier] as? String, "After Hours")
+        XCTAssertEqual(dict[MPNowPlayingInfoCollectionIdentifier] as? String, "After Hours")
         XCTAssertEqual(dict[MPMediaItemPropertyPlaybackDuration] as? Double ?? -1, 200, accuracy: 0.01)
         XCTAssertEqual(dict[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? -1, 42.5, accuracy: 0.01)
         XCTAssertEqual(dict[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? -1, 1.0, accuracy: 0.01)

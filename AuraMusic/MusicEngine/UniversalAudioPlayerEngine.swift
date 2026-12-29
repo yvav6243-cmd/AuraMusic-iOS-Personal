@@ -2415,7 +2415,7 @@ public final class UniversalAudioPlayerEngine: ObservableObject {
             MPMediaItemPropertyGenre: safeGenre,
             MPMediaItemPropertyPersistentID: NSNumber(value: stablePersistentID(for: track.id)),
             MPNowPlayingInfoPropertyExternalContentIdentifier: track.id,
-            MPNowPlayingInfoPropertyCollectionIdentifier: safeAlbum,
+            MPNowPlayingInfoCollectionIdentifier: safeAlbum,
             MPMediaItemPropertyPlaybackDuration: max(0, displayDuration),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, displayElapsed),
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
