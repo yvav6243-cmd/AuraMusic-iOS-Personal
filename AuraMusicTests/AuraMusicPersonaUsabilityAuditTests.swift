@@ -159,20 +159,27 @@ final class AuraMusicPersonaUsabilityAuditTests: XCTestCase {
             XCTAssertEqual(res.kind, c.expectedKind, "Persona #\(c.id): \(c.name)")
         }
 
-        // Verify portrait & Hyundai widescreen Car Mode metrics + hosting render
-        let portrait = CarModeLayoutMetrics.compute(for: CGSize(width: 393, height: 852))
-        let landscape = CarModeLayoutMetrics.compute(for: CGSize(width: 1024, height: 480))
-        XCTAssertFalse(portrait.isWidescreen)
-        XCTAssertTrue(landscape.isWidescreen)
-        XCTAssertGreaterThanOrEqual(portrait.primaryPlayButtonSize, 72)
-        XCTAssertGreaterThanOrEqual(landscape.primaryPlayButtonSize, 72)
-        XCTAssertGreaterThanOrEqual(landscape.skipButtonSize, 56)
-        XCTAssertGreaterThanOrEqual(landscape.listRowMinHeight, 66)
-
-        let host = UIHostingController(rootView: AppleMusicCarModeView(initialTab: .nowPlaying))
-        host.view.frame = CGRect(origin: .zero, size: CGSize(width: 852, height: 393))
-        host.view.layoutIfNeeded()
-        XCTAssertEqual(host.view.bounds.width, 852, accuracy: 0.5)
+        // Verify CarPlay screen gets the full 4-tab Apple Music-style car UI automatically while phone stays phone-only
+        let track = makeTrack(id: "CAR_GROUP_30", title: "Drive")
+        let carTabBar = AuraCarPlayTemplateBuilder.buildRootTabBarTemplate(
+            recentTracks: [track],
+            favoriteTracks: [track],
+            libraryTracks: [track],
+            playlists: [],
+            playlistTrackCounts: [:],
+            downloadedCount: 0,
+            radioStations: LiveRadioProvider.featuredStations,
+            trendingTracks: [track],
+            currentTrackID: track.id,
+            isPlaying: true,
+            onSelectTrack: { _, _ in },
+            onShuffleAll: {},
+            onSelectCategory: { _ in },
+            onSelectPlaylist: { _ in }
+        )
+        XCTAssertEqual(carTabBar.templates.count, 4)
+        XCTAssertTrue(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: track, isPlaying: true))
+        XCTAssertFalse(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: track, isPlaying: false))
     }
 
     // MARK: - Group 4: Personas #31–#40 — Fast Music Startup, Caching & Queue Performance
@@ -336,11 +343,11 @@ final class AuraMusicPersonaUsabilityAuditTests: XCTestCase {
         XCTAssertEqual(LyricSynchronizationEngine.litDotsCount(at: 4.0, forLineAt: 0, in: parsed, trackDuration: 60), 2)
         XCTAssertEqual(LyricSynchronizationEngine.litDotsCount(at: 5.8, forLineAt: 0, in: parsed, trackDuration: 60), 3)
 
-        // #58–#60 Wake-lock truth table: Lyrics OR Car Mode in foreground keeps screen awake; background/artwork restores Auto-Lock
-        XCTAssertTrue(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .lyrics, hasCurrentTrack: true, isAppActive: true, isCarModePresented: false, keepScreenAwakeInCarMode: false))
-        XCTAssertTrue(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: false, activeOverlayTab: .none, hasCurrentTrack: false, isAppActive: true, isCarModePresented: true, keepScreenAwakeInCarMode: true))
-        XCTAssertFalse(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .none, hasCurrentTrack: true, isAppActive: true, isCarModePresented: false, keepScreenAwakeInCarMode: true))
-        XCTAssertFalse(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .lyrics, hasCurrentTrack: true, isAppActive: false, isCarModePresented: true, keepScreenAwakeInCarMode: true))
+        // #58–#60 Wake-lock truth table: strictly Lyrics-only in foreground; artwork/background/collapsed restores Auto-Lock
+        XCTAssertTrue(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .lyrics, hasCurrentTrack: true, isAppActive: true))
+        XCTAssertFalse(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: false, activeOverlayTab: .lyrics, hasCurrentTrack: true, isAppActive: true))
+        XCTAssertFalse(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .none, hasCurrentTrack: true, isAppActive: true))
+        XCTAssertFalse(AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(isPlayerExpanded: true, activeOverlayTab: .lyrics, hasCurrentTrack: true, isAppActive: false))
     }
 
     // MARK: - Group 7: Personas #61–#70 — Strict Song Matching & Anti-Preview Integrity
@@ -452,14 +459,12 @@ final class AuraMusicPersonaUsabilityAuditTests: XCTestCase {
 
         // #87–#90 Car & audio settings persist cleanly across simulated app restarts
         let carA = CarAudioConnectionMonitor(userDefaults: srcSuite, observeSystemRouteChanges: false)
-        carA.autoLaunchCarModeOnCarBluetooth = false
         carA.autoResumeOnCarBluetooth = true
-        carA.keepScreenAwakeInCarMode = false
+        carA.treatAnyBluetoothAsCar = true
         carA.rememberCurrentBluetoothDeviceAsCar("ELANTRA-BT-90")
         let carB = CarAudioConnectionMonitor(userDefaults: srcSuite, observeSystemRouteChanges: false)
-        XCTAssertFalse(carB.autoLaunchCarModeOnCarBluetooth)
         XCTAssertTrue(carB.autoResumeOnCarBluetooth)
-        XCTAssertFalse(carB.keepScreenAwakeInCarMode)
+        XCTAssertTrue(carB.treatAnyBluetoothAsCar)
         XCTAssertTrue(carB.isDeviceRememberedAsCar("elantra-bt-90"))
     }
 

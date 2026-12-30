@@ -96,9 +96,7 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
         defer { suite.removePersistentDomain(forName: suiteName) }
 
         let monitor = CarAudioConnectionMonitor(userDefaults: suite, observeSystemRouteChanges: false)
-        monitor.autoLaunchCarModeOnCarBluetooth = false
         monitor.autoResumeOnCarBluetooth = true
-        monitor.keepScreenAwakeInCarMode = false
         monitor.treatAnyBluetoothAsCar = true
         monitor.rememberCurrentBluetoothDeviceAsCar("MY-CUSTOM-HEADUNIT-01")
 
@@ -113,9 +111,7 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
 
         // Fresh monitor reading from same suite simulates cold launch after update
         let reloaded = CarAudioConnectionMonitor(userDefaults: suite, observeSystemRouteChanges: false)
-        XCTAssertFalse(reloaded.autoLaunchCarModeOnCarBluetooth)
         XCTAssertTrue(reloaded.autoResumeOnCarBluetooth)
-        XCTAssertFalse(reloaded.keepScreenAwakeInCarMode)
         XCTAssertTrue(reloaded.treatAnyBluetoothAsCar)
         XCTAssertTrue(reloaded.isDeviceRememberedAsCar("MY-CUSTOM-HEADUNIT-01"))
 
@@ -124,7 +120,7 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
     }
 
     @MainActor
-    func testCarBluetoothAutoLaunchBannerAndAutoDismissLifecycle() throws {
+    func testCarBluetoothConnectAndDisconnectLifecycleUpdatesConnectionStateWithoutAlteringPhoneUI() throws {
         let suiteName = "AuraMusic.CarLifecycle.\(UUID().uuidString)"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         suite.removePersistentDomain(forName: suiteName)
@@ -132,60 +128,44 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
 
         let monitor = CarAudioConnectionMonitor(userDefaults: suite, observeSystemRouteChanges: false)
         let hyundai = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.bluetoothA2DP.rawValue, portName: "Hyundai Tucson")]
+        let airpods = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.bluetoothA2DP.rawValue, portName: "AirPods Pro")]
         let speaker = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.builtInSpeaker.rawValue, portName: "Speaker")]
 
-        // Foreground + auto-launch enabled -> opens Car Mode automatically and dismisses on disconnect
-        monitor.autoLaunchCarModeOnCarBluetooth = true
-        monitor.evaluateAudioRoute(outputs: hyundai, isAppActive: true, notifyPlayerEngine: false)
+        monitor.evaluateAudioRoute(outputs: hyundai, notifyPlayerEngine: false)
         XCTAssertTrue(monitor.isCarConnected)
         XCTAssertEqual(monitor.connectionKind, .hyundaiBluetooth)
-        XCTAssertTrue(monitor.isCarModePresented)
-        XCTAssertFalse(monitor.showCarConnectedBanner)
+        XCTAssertEqual(monitor.connectedDeviceName, "Hyundai Tucson")
+        XCTAssertEqual(monitor.activeBluetoothDeviceName, "Hyundai Tucson")
 
-        monitor.evaluateAudioRoute(outputs: speaker, isAppActive: true, notifyPlayerEngine: false)
+        monitor.evaluateAudioRoute(outputs: airpods, notifyPlayerEngine: false)
         XCTAssertFalse(monitor.isCarConnected)
-        XCTAssertFalse(monitor.isCarModePresented, "Auto-opened Car Mode MUST close cleanly when car disconnects")
+        XCTAssertEqual(monitor.connectionKind, .bluetoothAudio)
+        XCTAssertEqual(monitor.activeBluetoothDeviceName, "AirPods Pro")
 
-        // Auto-launch disabled -> shows banner instead of hijacking screen
-        monitor.autoLaunchCarModeOnCarBluetooth = false
-        monitor.evaluateAudioRoute(outputs: hyundai, isAppActive: true, notifyPlayerEngine: false)
-        XCTAssertFalse(monitor.isCarModePresented)
-        XCTAssertTrue(monitor.showCarConnectedBanner)
+        monitor.setCarPlayConnected(true, notifyPlayerEngine: false)
+        XCTAssertTrue(monitor.isCarPlayConnected)
+        XCTAssertTrue(monitor.isCarConnected)
+        XCTAssertEqual(monitor.connectionKind, .carPlay)
+        XCTAssertEqual(monitor.connectedDeviceName, "Apple CarPlay")
 
-        monitor.dismissCarBanner()
-        XCTAssertFalse(monitor.showCarConnectedBanner)
-
-        // Disconnect resets cleanly
-        monitor.evaluateAudioRoute(outputs: speaker, isAppActive: true, notifyPlayerEngine: false)
+        monitor.setCarPlayConnected(false, notifyPlayerEngine: false)
+        XCTAssertFalse(monitor.isCarPlayConnected)
         XCTAssertFalse(monitor.isCarConnected)
-        XCTAssertFalse(monitor.showCarConnectedBanner)
+
+        monitor.evaluateAudioRoute(outputs: speaker, notifyPlayerEngine: false)
+        XCTAssertFalse(monitor.isCarConnected)
+        XCTAssertEqual(monitor.connectionKind, .none)
+        XCTAssertNil(monitor.connectedDeviceName)
+        XCTAssertNil(monitor.activeBluetoothDeviceName)
     }
 
-    @MainActor
-    func testCarBluetoothManualOpenDoesNotAutoDismissOnDisconnect() throws {
-        let suiteName = "AuraMusic.CarManual.\(UUID().uuidString)"
-        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        suite.removePersistentDomain(forName: suiteName)
-        defer { suite.removePersistentDomain(forName: suiteName) }
+    func testCarPlayAutoPushesNowPlayingOnlyWhenMusicIsActivelyPlayingOnConnect() {
+        let track = makeTrack(id: "CP_AUTOPUSH_1", title: "Highway Star")
 
-        let monitor = CarAudioConnectionMonitor(userDefaults: suite, observeSystemRouteChanges: false)
-        let hyundai = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.bluetoothA2DP.rawValue, portName: "Hyundai Sonata")]
-        let speaker = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.builtInSpeaker.rawValue, portName: "Speaker")]
-
-        monitor.autoLaunchCarModeOnCarBluetooth = false
-        monitor.openCarModeManually()
-        XCTAssertTrue(monitor.isCarModePresented)
-
-        monitor.evaluateAudioRoute(outputs: hyundai, isAppActive: true, notifyPlayerEngine: false)
-        XCTAssertTrue(monitor.isCarConnected)
-        XCTAssertTrue(monitor.isCarModePresented)
-
-        monitor.evaluateAudioRoute(outputs: speaker, isAppActive: true, notifyPlayerEngine: false)
-        XCTAssertFalse(monitor.isCarConnected)
-        XCTAssertTrue(monitor.isCarModePresented, "Manually opened Car Mode MUST stay open until user taps Close")
-
-        monitor.dismissCarMode()
-        XCTAssertFalse(monitor.isCarModePresented)
+        XCTAssertTrue(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: track, isPlaying: true))
+        XCTAssertFalse(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: track, isPlaying: false))
+        XCTAssertFalse(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: nil, isPlaying: true))
+        XCTAssertFalse(AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(currentTrack: nil, isPlaying: false))
     }
 
     // MARK: - 6–11. Hyundai Bluetooth AVRCP 1.6 Metadata & Remote Commands
@@ -612,66 +592,59 @@ final class AuraMusicCarAndBluetoothTests: XCTestCase {
     }
 
     @MainActor
-    func testAppleMusicCarModeLayoutMetricsIdleTimerAndLiveHostingRenderAcrossPortraitAndLandscape() {
-        // 1. Touch-target ergonomics across SE portrait, Pro portrait, and Hyundai widescreen landscape
-        let se = CarModeLayoutMetrics.compute(for: CGSize(width: 375, height: 667))
-        XCTAssertFalse(se.isWidescreen)
-        XCTAssertGreaterThanOrEqual(se.primaryPlayButtonSize, 72)
-        XCTAssertGreaterThanOrEqual(se.skipButtonSize, 56)
-        XCTAssertGreaterThanOrEqual(se.listRowMinHeight, 66)
+    func testPhoneRootViewRemainsPhoneOnlyWhenHyundaiOrCarPlayIsConnected() {
+        let monitor = CarAudioConnectionMonitor.shared
+        defer { monitor.resetTransientStateForTesting() }
 
-        let pro = CarModeLayoutMetrics.compute(for: CGSize(width: 393, height: 852))
-        XCTAssertFalse(pro.isWidescreen)
-        XCTAssertGreaterThanOrEqual(pro.primaryPlayButtonSize, 80)
+        // 1. Simulate Hyundai Bluetooth + CarPlay connected simultaneously
+        let hyundai = [CarAudioRouteDescriptor(portTypeRaw: AVAudioSession.Port.bluetoothA2DP.rawValue, portName: "Hyundai Elantra")]
+        monitor.evaluateAudioRoute(outputs: hyundai, notifyPlayerEngine: false)
+        monitor.setCarPlayConnected(true, notifyPlayerEngine: false)
+        XCTAssertTrue(monitor.isCarConnected)
+        XCTAssertTrue(monitor.isCarPlayConnected)
 
-        let wide = CarModeLayoutMetrics.compute(for: CGSize(width: 852, height: 393))
-        XCTAssertTrue(wide.isWidescreen)
-        XCTAssertGreaterThanOrEqual(wide.primaryPlayButtonSize, 72)
-        XCTAssertGreaterThanOrEqual(wide.skipButtonSize, 56)
-        XCTAssertGreaterThanOrEqual(wide.artworkSize, 150)
-
-        // 2. Idle timer coordination: Car Mode awake in foreground, auto-lock restored in background or closed
+        // 2. Wake lock policy is now strictly Lyrics-only on iPhone (never kept awake for a car screen on phone)
         XCTAssertTrue(
             AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(
-                isPlayerExpanded: false,
-                activeOverlayTab: .none,
-                hasCurrentTrack: false,
-                isAppActive: true,
-                isCarModePresented: true,
-                keepScreenAwakeInCarMode: true
+                isPlayerExpanded: true,
+                activeOverlayTab: .lyrics,
+                hasCurrentTrack: true,
+                isAppActive: true
             )
         )
         XCTAssertFalse(
             AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(
                 isPlayerExpanded: false,
                 activeOverlayTab: .none,
-                hasCurrentTrack: false,
-                isAppActive: true,
-                isCarModePresented: true,
-                keepScreenAwakeInCarMode: false
+                hasCurrentTrack: true,
+                isAppActive: true
             )
         )
         XCTAssertFalse(
             AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(
-                isPlayerExpanded: false,
+                isPlayerExpanded: true,
                 activeOverlayTab: .none,
-                hasCurrentTrack: false,
-                isAppActive: false,
-                isCarModePresented: true,
-                keepScreenAwakeInCarMode: true
+                hasCurrentTrack: true,
+                isAppActive: true
+            )
+        )
+        XCTAssertFalse(
+            AppleMusicPlayerOverlayView.shouldPreventScreenAutoLock(
+                isPlayerExpanded: true,
+                activeOverlayTab: .lyrics,
+                hasCurrentTrack: true,
+                isAppActive: false
             )
         )
 
-        // 3. Live UIHostingController layout pass for all 4 Car Mode tabs in portrait and landscape
-        for tab in CarModeTab.allCases {
-            for size in [CGSize(width: 393, height: 852), CGSize(width: 852, height: 393)] {
-                let host = UIHostingController(rootView: AppleMusicCarModeView(initialTab: tab))
-                host.view.frame = CGRect(origin: .zero, size: size)
-                host.view.setNeedsLayout()
-                host.view.layoutIfNeeded()
-                XCTAssertEqual(host.view.bounds.size.width, size.width, accuracy: 0.5)
-                XCTAssertEqual(host.view.bounds.size.height, size.height, accuracy: 0.5)
-            }
-        }
+        // 3. Phone root view renders cleanly without any modal car UI or banner while connected to car
+        let size = CGSize(width: 393, height: 852)
+        let host = UIHostingController(rootView: RootAppleMusicTabView().modelContainer(PersistenceController.shared.container))
+        host.view.frame = CGRect(origin: .zero, size: size)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(host.view.bounds.size.width, size.width, accuracy: 0.5)
+        XCTAssertEqual(host.view.bounds.size.height, size.height, accuracy: 0.5)
+        XCTAssertNil(host.presentedViewController, "Phone MUST NOT present a Car Mode modal over the phone UI")
     }
 }

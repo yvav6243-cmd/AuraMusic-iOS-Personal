@@ -179,21 +179,7 @@ public struct SettingsAndPersonalizationView: View {
                             .lineLimit(1)
                     }
 
-                    Button {
-                        dismiss()
-                        carMonitor.openCarModeManually()
-                    } label: {
-                        Label("Open Car Mode (Apple Music Car UI)", systemImage: "car.front.waves.up.fill")
-                            .foregroundStyle(AuraTheme.accentPink)
-                    }
-
-                    Toggle("Auto-Open Car Mode on Car Bluetooth", isOn: $carMonitor.autoLaunchCarModeOnCarBluetooth)
-                        .tint(AuraTheme.accentPink)
-
                     Toggle("Auto-Resume Playback in Car", isOn: $carMonitor.autoResumeOnCarBluetooth)
-                        .tint(AuraTheme.accentPink)
-
-                    Toggle("Keep Screen Awake in Car Mode", isOn: $carMonitor.keepScreenAwakeInCarMode)
                         .tint(AuraTheme.accentPink)
 
                     Toggle("Treat Any Bluetooth Audio as Car", isOn: $carMonitor.treatAnyBluetoothAsCar)
@@ -219,7 +205,7 @@ public struct SettingsAndPersonalizationView: View {
                 } header: {
                     Text("Car, Hyundai Bluetooth & CarPlay")
                 } footer: {
-                    Text("Hyundai Bluetooth AVRCP 1.6 metadata, album art, queue index, and steering-wheel buttons work automatically. Native CarPlay activates when built with Apple's CarPlay Audio entitlement.")
+                    Text("Your iPhone always stays in the standard phone interface. When connected via Apple CarPlay, the Apple Music-style car UI launches automatically on your car screen (requires Apple's CarPlay Audio entitlement). Hyundai Bluetooth AVRCP 1.6 metadata, album art, queue index, and steering-wheel buttons work automatically without any entitlement.")
                 }
 
                 // 6. Personal Library Backup, Restore & Storage

@@ -559,6 +559,13 @@ public final class AuraCarPlayTemplateBuilder {
             template.add(observer)
         }
     }
+
+    nonisolated public static func shouldAutoPushNowPlayingOnConnect(
+        currentTrack: UniversalTrack?,
+        isPlaying: Bool
+    ) -> Bool {
+        currentTrack != nil && isPlaying
+    }
 }
 
 // MARK: - CarPlay Scene Delegate
@@ -636,7 +643,19 @@ public final class AuraCarPlaySceneDelegate: UIResponder, CPTemplateApplicationS
     private func configureNowPlayingAndRootTemplate() {
         refreshNowPlayingButtons(attachObserver: true)
         let rootTemplate = makeCurrentRootTabBarTemplate()
-        interfaceController?.setRootTemplate(rootTemplate, animated: false, completion: nil)
+        let player = UniversalAudioPlayerEngine.shared
+        let shouldPushNowPlaying = AuraCarPlayTemplateBuilder.shouldAutoPushNowPlayingOnConnect(
+            currentTrack: player.currentTrack,
+            isPlaying: player.isPlaying
+        )
+        interfaceController?.setRootTemplate(rootTemplate, animated: false) { [weak self] success, _ in
+            guard success, shouldPushNowPlaying else { return }
+            Task { @MainActor [weak self] in
+                guard let ic = self?.interfaceController,
+                      ic.topTemplate !== CPNowPlayingTemplate.shared else { return }
+                ic.pushTemplate(CPNowPlayingTemplate.shared, animated: false, completion: nil)
+            }
+        }
     }
 
     @MainActor

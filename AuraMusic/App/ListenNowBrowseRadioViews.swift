@@ -191,7 +191,6 @@ public final class MusicDiscoveryViewModel: ObservableObject {
 public struct ListenNowTabView: View {
     @ObservedObject var discovery: MusicDiscoveryViewModel = .shared
     @ObservedObject var persistence: PersistenceController = .shared
-    @ObservedObject var carMonitor: CarAudioConnectionMonitor = .shared
 
     @State private var showSettingsSheet: Bool = false
     @State private var showAppleImportSheet: Bool = false
@@ -421,22 +420,6 @@ public struct ListenNowTabView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        carMonitor.openCarModeManually()
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "car.fill")
-                                .foregroundStyle(AuraTheme.accentPink)
-                            if carMonitor.isCarConnected {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: 3, y: -3)
-                            }
-                        }
-                    }
-                    .accessibilityLabel("Режим авто")
-
                     Button {
                         showAppleImportSheet = true
                     } label: {

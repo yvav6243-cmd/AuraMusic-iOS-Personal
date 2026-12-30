@@ -49,9 +49,7 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     public static let shared = CarAudioConnectionMonitor()
 
     internal enum DefaultsKey {
-        static let autoLaunchCarModeOnCarBluetooth = "aura.car.autoLaunchCarMode.v1"
         static let autoResumeOnCarBluetooth = "aura.car.autoResume.v1"
-        static let keepScreenAwakeInCarMode = "aura.car.keepScreenAwake.v1"
         static let treatAnyBluetoothAsCar = "aura.car.treatAnyBluetoothAsCar.v1"
         static let customCarDeviceNames = "aura.car.customDeviceNames.v1"
     }
@@ -83,16 +81,8 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     @Published public private(set) var connectionKind: CarConnectionKind = .none
     @Published public private(set) var connectedDeviceName: String? = nil
     @Published public private(set) var activeBluetoothDeviceName: String? = nil
-    @Published public var isCarModePresented: Bool = false
-    @Published public var showCarConnectedBanner: Bool = false
 
-    @Published public var autoLaunchCarModeOnCarBluetooth: Bool = true {
-        didSet { persistSettingsIfReady() }
-    }
     @Published public var autoResumeOnCarBluetooth: Bool = false {
-        didSet { persistSettingsIfReady() }
-    }
-    @Published public var keepScreenAwakeInCarMode: Bool = true {
         didSet { persistSettingsIfReady() }
     }
     @Published public var treatAnyBluetoothAsCar: Bool = false {
@@ -114,7 +104,6 @@ public final class CarAudioConnectionMonitor: ObservableObject {
 
     private let defaults: UserDefaults
     private var isRestoringSettings: Bool = false
-    private var wasAutoPresentedCarMode: Bool = false
     private var lastKnownOutputs: [CarAudioRouteDescriptor] = []
     private var routeObserverToken: NSObjectProtocol?
 
@@ -263,20 +252,10 @@ public final class CarAudioConnectionMonitor: ObservableObject {
         isRestoringSettings = true
         defer { isRestoringSettings = false }
 
-        if let val = defaults.object(forKey: DefaultsKey.autoLaunchCarModeOnCarBluetooth) as? Bool {
-            self.autoLaunchCarModeOnCarBluetooth = val
-        } else {
-            self.autoLaunchCarModeOnCarBluetooth = true
-        }
         if let val = defaults.object(forKey: DefaultsKey.autoResumeOnCarBluetooth) as? Bool {
             self.autoResumeOnCarBluetooth = val
         } else {
             self.autoResumeOnCarBluetooth = false
-        }
-        if let val = defaults.object(forKey: DefaultsKey.keepScreenAwakeInCarMode) as? Bool {
-            self.keepScreenAwakeInCarMode = val
-        } else {
-            self.keepScreenAwakeInCarMode = true
         }
         if let val = defaults.object(forKey: DefaultsKey.treatAnyBluetoothAsCar) as? Bool {
             self.treatAnyBluetoothAsCar = val
@@ -291,9 +270,7 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     }
 
     internal func persistSettings(to defaults: UserDefaults) {
-        defaults.set(autoLaunchCarModeOnCarBluetooth, forKey: DefaultsKey.autoLaunchCarModeOnCarBluetooth)
         defaults.set(autoResumeOnCarBluetooth, forKey: DefaultsKey.autoResumeOnCarBluetooth)
-        defaults.set(keepScreenAwakeInCarMode, forKey: DefaultsKey.keepScreenAwakeInCarMode)
         defaults.set(treatAnyBluetoothAsCar, forKey: DefaultsKey.treatAnyBluetoothAsCar)
         defaults.set(Array(customCarDeviceNames).sorted(), forKey: DefaultsKey.customCarDeviceNames)
     }
@@ -304,21 +281,6 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     }
 
     // MARK: - User Actions & State Transitions
-
-    public func openCarModeManually() {
-        wasAutoPresentedCarMode = false
-        showCarConnectedBanner = false
-        isCarModePresented = true
-    }
-
-    public func dismissCarMode() {
-        wasAutoPresentedCarMode = false
-        isCarModePresented = false
-    }
-
-    public func dismissCarBanner() {
-        showCarConnectedBanner = false
-    }
 
     public func isDeviceRememberedAsCar(_ deviceName: String) -> Bool {
         let normalized = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -350,7 +312,6 @@ public final class CarAudioConnectionMonitor: ObservableObject {
             isCarConnected = true
             connectionKind = .carPlay
             connectedDeviceName = "Apple CarPlay"
-            showCarConnectedBanner = false
             if !wasCarConnected && notifyPlayerEngine {
                 UniversalAudioPlayerEngine.shared.handleCarBluetoothConnected(
                     deviceName: "Apple CarPlay",
@@ -378,10 +339,8 @@ public final class CarAudioConnectionMonitor: ObservableObject {
     public func evaluateAudioRoute(
         outputs: [CarAudioRouteDescriptor],
         reason: AVAudioSession.RouteChangeReason = .newDeviceAvailable,
-        isAppActive: Bool? = nil,
         notifyPlayerEngine: Bool = true
     ) {
-        let resolvedAppActive = isAppActive ?? (UIApplication.shared.applicationState == .active)
         lastKnownOutputs = outputs
         let wasCarConnected = isCarConnected
         let classification = Self.classifyRoute(
@@ -410,29 +369,11 @@ public final class CarAudioConnectionMonitor: ObservableObject {
         connectionKind = effectiveKind
         connectedDeviceName = effectiveName
 
-        let didConnectCar = (!wasCarConnected && effectiveCarConnected)
-        let didDisconnectCar = (wasCarConnected && !effectiveCarConnected)
-
-        if didConnectCar {
-            if notifyPlayerEngine {
-                UniversalAudioPlayerEngine.shared.handleCarBluetoothConnected(
-                    deviceName: effectiveName,
-                    shouldAutoResume: autoResumeOnCarBluetooth
-                )
-            }
-            if autoLaunchCarModeOnCarBluetooth && resolvedAppActive && !isCarPlayConnected {
-                wasAutoPresentedCarMode = true
-                isCarModePresented = true
-                showCarConnectedBanner = false
-            } else if !isCarPlayConnected && !isCarModePresented {
-                showCarConnectedBanner = true
-            }
-        } else if didDisconnectCar {
-            showCarConnectedBanner = false
-            if wasAutoPresentedCarMode {
-                isCarModePresented = false
-                wasAutoPresentedCarMode = false
-            }
+        if !wasCarConnected && effectiveCarConnected && notifyPlayerEngine {
+            UniversalAudioPlayerEngine.shared.handleCarBluetoothConnected(
+                deviceName: effectiveName,
+                shouldAutoResume: autoResumeOnCarBluetooth
+            )
         }
     }
 
@@ -444,9 +385,6 @@ public final class CarAudioConnectionMonitor: ObservableObject {
         connectionKind = .none
         connectedDeviceName = nil
         activeBluetoothDeviceName = nil
-        isCarModePresented = false
-        showCarConnectedBanner = false
-        wasAutoPresentedCarMode = false
         lastKnownOutputs = []
     }
 }
